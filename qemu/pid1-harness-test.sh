@@ -15,13 +15,14 @@
 #   qemu/pid1-harness-test.sh                  # default kernel
 #   qemu/pid1-harness-test.sh /boot/vmlinuz-…  # explicit kernel
 #   qemu/pid1-harness-test.sh "" 30            # 30s timeout
+#
+# Default timeout: 20s under KVM, 120s under TCG.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL="${1:-}"
-TIMEOUT="${2:-20}"
 INITRAMFS="${SCRIPT_DIR}/initramfs.cpio.gz"
 
 if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
@@ -42,10 +43,14 @@ if [ ! -f "$INITRAMFS" ] || [ "${PROJECT_DIR}/build/argonaut" -nt "$INITRAMFS" ]
     bash "${SCRIPT_DIR}/build-initramfs.sh"
 fi
 
-ACCEL_FLAGS="-cpu host,+invtsc -enable-kvm"
-if [ ! -r /dev/kvm ]; then
-    echo "WARNING: /dev/kvm not readable — running under TCG (sakshi clock_init will panic)."
-    ACCEL_FLAGS="-cpu max,+invtsc"
+# KVM or TCG, as boot-test.sh chooses.
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    ACCEL_FLAGS="-cpu host,+invtsc -enable-kvm"
+    TIMEOUT="${2:-20}"
+else
+    echo "NOTE: /dev/kvm is not usable: running under TCG, which is slower."
+    ACCEL_FLAGS="-cpu max"
+    TIMEOUT="${2:-120}"
 fi
 
 echo "=== argonaut PID-1 HARNESS TEST (M3 + L3 end-to-end) ==="
@@ -88,7 +93,9 @@ for marker in \
     "argonaut: harness l3 marker:" \
     "argonaut: harness l3 ok" \
     "argonaut: harness done"; do
-    if echo "$RUNTIME_OUT" | grep -aqF "$marker"; then
+    # Not `echo ... | grep -q`: grep exits at the match, echo can then die of SIGPIPE,
+    # and pipefail turns a marker that is there into a missing one.
+    if grep -aqF "$marker" <<< "$RUNTIME_OUT"; then
         echo "  OK: $marker"
     else
         echo "  FAIL: missing marker — \"$marker\""
@@ -96,7 +103,7 @@ for marker in \
     fi
 done
 
-if echo "$RUNTIME_OUT" | grep -aqE "^argonaut: harness (m3|l3) FAIL"; then
+if grep -aqE "^argonaut: harness (m3|l3) FAIL" <<< "$RUNTIME_OUT"; then
     echo "  FAIL: harness self-test reported failure:"
     echo "$RUNTIME_OUT" | grep -aE "^argonaut: harness (m3|l3) FAIL" | sed 's/^/    /'
     fail=1

@@ -18,13 +18,14 @@
 #   qemu/boot-test.sh                            # default kernel
 #   qemu/boot-test.sh /boot/vmlinuz-linux-lts    # explicit kernel
 #   qemu/boot-test.sh "" 10                      # 10s timeout
+#
+# Default timeout: 15s under KVM, 120s under TCG.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL="${1:-}"
-TIMEOUT="${2:-15}"
 INITRAMFS="${SCRIPT_DIR}/initramfs.cpio.gz"
 
 # Hard requirement — bail with a clear install hint rather than
@@ -50,6 +51,19 @@ if [ ! -f "$INITRAMFS" ] || [ "${PROJECT_DIR}/build/argonaut" -nt "$INITRAMFS" ]
     bash "${SCRIPT_DIR}/build-initramfs.sh"
 fi
 
+# KVM when /dev/kvm is usable, TCG otherwise. Both reach every marker; TCG is
+# only slower to boot the kernel. `+invtsc` gives the guest the invariant TSC a
+# real host has, so KVM runs sakshi's fast clock. TCG has no such bit, and
+# sakshi reads its reference clock there instead.
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    ACCEL_FLAGS="-cpu host,+invtsc -enable-kvm"
+    TIMEOUT="${2:-15}"
+else
+    echo "NOTE: /dev/kvm is not usable: running under TCG, which is slower."
+    ACCEL_FLAGS="-cpu max"
+    TIMEOUT="${2:-120}"
+fi
+
 INIT_SIZE=$(wc -c < "${PROJECT_DIR}/build/argonaut")
 echo "=== argonaut PID-1 BOOT TEST ==="
 echo "  kernel:    $KERNEL"
@@ -66,21 +80,6 @@ trap "rm -f $LOG" EXIT
 # any kernel panic (e.g. argonaut returning from main when PID 1)
 # triggers a clean qemu shutdown after 5s rather than hanging.
 # `console=ttyS0` routes kernel + stdio to qemu's serial monitor.
-# sakshi's `_sk_clock_init` panics if CPUID 0x80000007 EDX bit 8
-# (invariant TSC) is absent. qemu's TCG emulation doesn't expose
-# the bit even with `-cpu max,+invtsc`; only KVM + `-cpu host,+invtsc`
-# faithfully passes it through. We KVM-accel when /dev/kvm is
-# readable and fall back to TCG with a clear "harness needs KVM"
-# diagnostic otherwise.
-ACCEL_FLAGS="-cpu host,+invtsc -enable-kvm"
-if [ ! -r /dev/kvm ]; then
-    echo "WARNING: /dev/kvm not readable — running under TCG."
-    echo "  sakshi will panic on missing invariant TSC; this run will fail."
-    echo "  Add yourself to the 'kvm' group (Arch: usermod -aG kvm \$USER + relog)"
-    echo "  or run as root."
-    ACCEL_FLAGS="-cpu max,+invtsc"
-fi
-
 timeout "$TIMEOUT" qemu-system-x86_64 \
     -kernel "$KERNEL" \
     -initrd "$INITRAMFS" \

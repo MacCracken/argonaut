@@ -14,7 +14,7 @@ the record (CLAUDE.md, Docs).
 | Note | What it says | What it affects |
 |---|---|---|
 | [001](001-cross-arch-aarch64.md) | aarch64 portability is in the source, not the compiler; CI requires the native and cross builds to be byte-identical | Any syscall in `src/`; the aarch64 release artifact |
-| [002](002-qemu-pid1-harness.md) | The qemu PID-1 harness needs KVM and an invariant TSC | `qemu/`; the CI `qemu-pid1` job |
+| [002](002-qemu-pid1-harness.md) | argonaut as real PID 1 under qemu: KVM where there is one, TCG where there is not | `qemu/`; the CI `qemu-pid1` job |
 | [005](005-edge-boot-tpm-key-policy.md) | The TPM key-release policy belongs to the enroller, not argonaut | Edge boot; kybernet's LUKS enrolment |
 
 Numbers 003 and 004 were toolchain notes, deleted at 1.8.5. They are not reused.

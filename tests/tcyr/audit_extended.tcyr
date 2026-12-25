@@ -97,6 +97,21 @@ fn main() {
     assert_eq(audit_log_verify_snapshot(0, vk), 0, "sign: 0 proof → 0");
 
     # =====================================================================
+    # Exports — a write that fails is reported (libro 2.15.0)
+    # =====================================================================
+    test_group("audit-ext-export");
+
+    var devnull = sys_open("/dev/null", 1, 0);
+    assert_eq(audit_log_export_jsonl(chain, devnull), 0, "export: JSONL that is written");
+    assert_eq(audit_log_export_csv(chain, devnull), 0, "export: CSV that is written");
+    sys_close(devnull);
+    var full = sys_open("/dev/full", 1, 0);
+    assert(full >= 0, "export: /dev/full opens");
+    assert_eq(audit_log_export_jsonl(chain, full), -1, "export: JSONL to a full disk");
+    assert_eq(audit_log_export_csv(chain, full), -1, "export: CSV to a full disk");
+    sys_close(full);
+
+    # =====================================================================
     # PatraStore persistence — open, record, close, reopen, verify
     # =====================================================================
     test_group("audit-ext-persist");

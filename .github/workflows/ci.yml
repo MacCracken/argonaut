@@ -150,7 +150,7 @@ jobs:
           for t in tests/tcyr/*.tcyr; do
             out=$(cyrius test "$t" 2>&1)
             sum=$(echo "$out" | grep -E "^[0-9]+ passed,")
-            if echo "$sum" | grep -q "0 failed"; then
+            if echo "$sum" | grep -q ", 0 failed"; then
               pass=$((pass + 1))
               n=$(echo "$sum" | grep -oP "^\d+")
               asserts=$((asserts + n))
@@ -262,7 +262,7 @@ jobs:
           for t in tests/tcyr/*.tcyr; do
             out=$(cyrius test "$t" 2>&1)
             sum=$(echo "$out" | grep -E "^[0-9]+ passed,")
-            if echo "$sum" | grep -q "0 failed"; then
+            if echo "$sum" | grep -q ", 0 failed"; then
               pass=$((pass + 1))
               n=$(echo "$sum" | grep -oP "^\d+")
               asserts=$((asserts + n))
@@ -301,12 +301,9 @@ jobs:
           path: build
 
       - name: Prepare KVM, qemu and a kernel
-        # The harness needs KVM and an invariant TSC: it boots with
-        # `-cpu host,+invtsc`, and sakshi's clock init panics without one
-        # (arch note 002). Where the runner lacks either, both steps below are
-        # skipped with a warning on the run. Where both are present, a failure
-        # is a real failure.
-        id: prep
+        # Both scripts use KVM when /dev/kvm is usable and TCG when it is not
+        # (arch note 002), so nothing here is skipped and a failure is a real
+        # failure.
         timeout-minutes: 10
         run: |
           chmod +x build/argonaut
@@ -314,20 +311,16 @@ jobs:
           # packs the tested binaries instead of rebuilding them (this job
           # installs no toolchain).
           touch build/argonaut qemu/helpers/l3-helper
-          if [ ! -e /dev/kvm ]; then
-            echo "::warning::/dev/kvm is absent on this runner: qemu PID-1 harness skipped"
-            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          # The node exists and nothing recreates it during the job, so set its
-          # mode directly. A udev rule applies asynchronously: `udevadm trigger`
-          # returns before the mode changes.
-          sudo chmod 0666 /dev/kvm
-          [ -r /dev/kvm ] && [ -w /dev/kvm ] || {
-            ls -l /dev/kvm
-            echo "::error::/dev/kvm exists but is not usable after chmod 0666"; exit 1; }
-          if ! grep -qw nonstop_tsc /proc/cpuinfo; then
-            echo "::warning::the runner's CPU reports no invariant TSC (nonstop_tsc): qemu PID-1 harness skipped"
-            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          if [ -e /dev/kvm ]; then
+            # The node exists and nothing recreates it during the job, so set
+            # its mode directly. A udev rule applies asynchronously: `udevadm
+            # trigger` returns before the mode changes.
+            sudo chmod 0666 /dev/kvm
+            [ -r /dev/kvm ] && [ -w /dev/kvm ] || {
+              ls -l /dev/kvm
+              echo "::error::/dev/kvm exists but is not usable after chmod 0666"; exit 1; }
+          else
+            echo "::notice::/dev/kvm is absent on this runner: the guest runs under TCG"
           fi
           sudo apt-get update -q
           # busybox for the harness's M3/L3 cases; bsdcpio (libarchive-tools)
@@ -336,14 +329,11 @@ jobs:
             qemu-system-x86 busybox-static libarchive-tools
           # The runner's own kernel (/boot is root-only).
           sudo install -m 0644 "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"
-          echo "run=true" >> "$GITHUB_OUTPUT"
 
       - name: Boot test
-        if: steps.prep.outputs.run == 'true'
         run: bash qemu/boot-test.sh "$RUNNER_TEMP/vmlinuz"
 
       - name: PID-1 harness (M3 + L3)
-        if: steps.prep.outputs.run == 'true'
         run: bash qemu/pid1-harness-test.sh "$RUNNER_TEMP/vmlinuz"
 
   security:

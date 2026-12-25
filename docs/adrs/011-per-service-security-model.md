@@ -68,4 +68,5 @@ The dual-path architecture described here does not exist.
 
 Enforcement is the consumer's, through the pre-exec hook: see ADR-013. kybernet's hook
 applies cgroup placement, `no_new_privs`, capabilities, the uid/gid drop, Landlock and
-seccomp. With no hook, a service runs with PID 1's full root privileges.
+seccomp. With no hook none of these apply, except the uid, gid and groups the definition names,
+which argonaut's spawn child sets itself since 1.20.0.

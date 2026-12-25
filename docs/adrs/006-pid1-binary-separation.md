@@ -46,7 +46,8 @@ The `argonaut-init` binary crate was renamed/evolved into **kybernet**, a separa
 
 - **The library is not free of OS primitives** (see the ADR-001 update). What stayed out
   of argonaut is service *policy*: privilege drop, sandboxing and cgroups, which the
-  consumer applies through the pre-exec hook (ADR-013).
+  consumer applies through the pre-exec hook (ADR-013). Since 1.20.0 argonaut sets a
+  definition's uid, gid and groups itself when no hook is registered.
 - **kybernet links argonaut in-process**, as one process with its own event loop. It is
   not a separate manager process.
 - **argonaut's own binary is a minimal PID 1** (since 1.6.0); see the ADR-003 update.

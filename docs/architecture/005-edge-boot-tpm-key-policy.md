@@ -80,7 +80,7 @@ the verified root hash into PCR 15, unlock, then cap PCR 15.
 
 ## Verification
 
-None in argonaut: there is no TPM code to test. The kybernet-side steps need real hardware
-(a TPM2 and a LUKS2 TPM token). kybernet's roadmap tracks them under "Harness work"
-(a TPM and a LUKS2 token under `swtpm`) and "Needs real hardware". argonaut's roadmap
-lists the enrolment in its Kybernet-side section.
+None in argonaut: there is no TPM code to test. kybernet has measured the root into PCR 15
+before the unlock and capped it afterwards since its 1.11.0, with the token bound to PCR 7
++ 15. Its harness boots that against a software TPM (`swtpm`), on x86_64 since 1.11.0 and on
+aarch64 since 1.11.1. Validation on real hardware is still open in kybernet's roadmap.

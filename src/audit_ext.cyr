@@ -23,6 +23,11 @@
 # `audit_log_record` paths don't (chain itself is allocator-only).
 # Guarded with a static so callers can invoke `audit_ext_init` lazily
 # without worrying about double-init.
+#
+# patra keeps its locks, reserved pages and file table for the life of the process, and
+# takes them from alloc(): here, and in the first open. They must not come from a scope the
+# caller takes back (`_kept_begin`, src/audit.cyr): the next open waited for ever on a lock
+# that was somebody else's memory. An init patra refused is tried again at the next call.
 
 var _audit_ext_inited = 0;
 
@@ -30,8 +35,9 @@ fn audit_ext_init() {
     if (_audit_ext_inited == 1) { return 0; }
     fl_init();
     ed25519_init();
-    patra_init();
-    _audit_ext_inited = 1;
+    var kept = _kept_begin();
+    if (patra_init() == PATRA_OK) { _audit_ext_inited = 1; }
+    _kept_end(kept);
     return 0;
 }
 
@@ -45,14 +51,17 @@ fn audit_ext_init() {
 #   +8   store               — PatraStore handle
 #   +16  path                — Str (diagnostics only)
 #   +24  _force_disk_fail    — 1.5.5 audit test hook (0 = normal,
-#                              1 = make next patrastore_append
-#                              return non-zero without touching disk).
+#                              1 = every record fails as an append that
+#                              did not reach the disk).
 #                              Production callers leave this at 0.
+#   +32  _unstored           — the last record's entry when the store
+#                              refused it, else 0.
 struct PersistentAuditLog {
     chain;
     store;
     path;
     _force_disk_fail;
+    _unstored;
 }
 
 fn pal_chain(pal) { return load64(pal); }
@@ -94,7 +103,9 @@ fn _audit_ext_test_mutate_first_detail(path) {
 # Returns the wrapper pointer or 0 on any failure (open / verify).
 fn audit_log_open_persistent(path) {
     audit_ext_init();
+    var kept = _kept_begin();
     var store = patrastore_open(path);
+    _kept_end(kept);
     if (store == 0) { return 0; }
 
     # Replay any prior entries — chain_from_entries preserves their
@@ -133,47 +144,70 @@ fn audit_log_open_persistent(path) {
     store64(pal + 8,  store);
     store64(pal + 16, path);
     store64(pal + 24, 0);                # _force_disk_fail (1.5.5 test hook, off)
+    store64(pal + 32, 0);                # _unstored
     return pal;
+}
+
+# ⚠ AN ENTRY THE STORE DID NOT TAKE LEAVES THE CHAIN BEFORE THE NEXT ONE IS LINKED
+# (1.21.0). It used to stay for good: the next record that did reach the disk was linked
+# to an entry that is not there, so the next boot's audit_log_open_persistent failed
+# chain_verify and init fell back to an in-memory log. One full disk cost the whole log.
+#
+# A failed append does not say the entry is not stored: when the row is written and its
+# sync fails, it is there, and rewinding over it would break the chain the other way. So
+# the store is asked (patrastore_has reads every row, after a failure only), and only a
+# clear "no" takes the entry off. libro 2.15.0 documents this order.
+#
+# While the store cannot be read either, nobody knows which entry the next one must link
+# to, and guessing wrong costs the log. So nothing is linked: the entry stays pending, the
+# new record is refused, and the next one asks again.
+#
+# Returns 1 when the chain ends at an entry the store holds, 0 when that is not known.
+fn _pal_settle(pal) {
+    var e = load64(pal + 32);
+    if (e == 0) { return 1; }
+    var held = patrastore_has(load64(pal + 8), e);
+    if (held < 0) {
+        sakshi_error("audit: the store cannot be read, record refused", 47);
+        return 0;
+    }
+    store64(pal + 32, 0);
+    if (held == 0) { chain_rewind(load64(pal), e); }
+    return 1;
+}
+
+# Write the entry `e`, just linked, to the store. Returns `e`, or 0 when the append failed.
+fn _pal_store_entry(pal, e) {
+    var rc = PATRA_ERR_IO;
+    # Test hook: bypass real patra to simulate disk failure.
+    if (load64(pal + 24) == 0) { rc = patrastore_append(load64(pal + 8), e); }
+    if (rc == PATRA_OK) { return e; }
+    store64(pal + 32, e);
+    return 0;
 }
 
 # audit_log_record_persistent(pal, service, event_type) — append to both
 # the in-memory chain and the on-disk store. Returns the libro entry
 # pointer on full success; **returns 0 if patrastore_append failed**
-# (1.5.5 audit MEDIUM-2 fix). The in-memory chain still carries the
-# entry (rolling back would break the hash linkage for subsequent
-# appends), but the 0 return signals "disk diverged from chain;
-# treat this entry as unrecorded for durability purposes".
+# (1.5.5 audit MEDIUM-2 fix), and 0 while an earlier failed append cannot be
+# settled. Treat that record as not made: the in-memory chain never carries it,
+# or only until the next one (`_pal_settle`).
 fn audit_log_record_persistent(pal, service, event_type) {
-    var chain = load64(pal);
-    var store = load64(pal + 8);
+    if (_pal_settle(pal) == 0) { return 0; }
     var severity = audit_event_severity(event_type);
-    var source = str_from("argonaut");
-    var action = str_from(event_type_str(event_type));
-    var details = str_from(service);
-    var e = chain_append(chain, severity, source, action, details);
-    # Test hook: bypass real patra to simulate disk failure.
-    if (load64(pal + 24) == 1) { return 0; }
-    var rc = patrastore_append(store, e);
-    if (rc != 0) { return 0; }       # libro convention: non-zero = error
-    return e;
+    var kept = _kept_begin();
+    var e = chain_append(load64(pal), severity, _audit_source_str(),
+      _audit_action_str(event_type), _audit_text(service));
+    _kept_end(kept);
+    return _pal_store_entry(pal, e);
 }
 
 # audit_log_record_persistent_with_agent — same shape with explicit
 # agent_id; matches the in-memory `audit_log_record_with_agent` API.
-# Same MEDIUM-2 disk-fail contract: returns 0 on patrastore_append failure.
+# Same disk-fail contract: returns 0 where that one does.
 fn audit_log_record_persistent_with_agent(pal, service, event_type, agent) {
-    var chain = load64(pal);
-    var store = load64(pal + 8);
-    var severity = audit_event_severity(event_type);
-    var source = str_from("argonaut");
-    var action = str_from(event_type_str(event_type));
-    var details = str_from(service);
-    var e = chain_append_with_agent(chain, severity, source, action, details,
-      str_from(agent));
-    if (load64(pal + 24) == 1) { return 0; }
-    var rc = patrastore_append(store, e);
-    if (rc != 0) { return 0; }
-    return e;
+    if (_pal_settle(pal) == 0) { return 0; }
+    return _pal_store_entry(pal, audit_log_record_with_agent(load64(pal), service, event_type, agent));
 }
 
 # audit_log_flush_persistent(pal) — durability barrier. Forces any
@@ -294,6 +328,9 @@ fn audit_log_verify_consistency(cp, expected_new_root) {
 # chain rejected at verify) at fixed cost, while per-entry signing
 # pays the signature-overhead on every record.
 
+# Each keygen returns 0 when the kernel gives it no random bytes (libro 2.11.4 on), and
+# audit_log_sign_snapshot and audit_log_signer_verifying_key answer 0 for that key.
+#
 # audit_log_keygen() — Ed25519. Most consumers; smallest footprint.
 fn audit_log_keygen() {
     audit_ext_init();

@@ -3,6 +3,7 @@ include "tests/test_header.cyr"
 
 fn main() {
     alloc_init();
+    fl_poison_enable();
     test_group("health-exec");
 
     # --- check_process_alive: self ---
@@ -130,19 +131,19 @@ fn main() {
     # allocation anywhere down the chain.
     var alloc_target = str_from("/bin/true");
     check_command(alloc_target, 5000);          # warm every lazy slot first
-    var alloc_before = alloc_used();
+    var alloc_before = heap_spent();
     var ai = 0;
     while (ai < 50) { check_command(alloc_target, 5000); ai = ai + 1; }
-    var per_call = (alloc_used() - alloc_before) / 50;
+    var per_call = (heap_spent() - alloc_before) / 50;
     assert_eq(per_call, 0, "check_command allocates nothing per call");
 
     # And the same for a multi-word command, which takes the argv-building path.
     var alloc_multi = str_from("/bin/sh -c true");
     check_command(alloc_multi, 5000);
-    var multi_before = alloc_used();
+    var multi_before = heap_spent();
     var mi = 0;
     while (mi < 50) { check_command(alloc_multi, 5000); mi = mi + 1; }
-    assert_eq((alloc_used() - multi_before) / 50, 0,
+    assert_eq((heap_spent() - multi_before) / 50, 0,
       "a multi-word check_command allocates nothing per call either");
 
     # 1.16.1 audit B-8 — and for a BARE command name, which takes the PATH
@@ -151,10 +152,10 @@ fn main() {
     # `/bin/true`); it now resolves into static storage.
     var alloc_bare = str_from("true");
     check_command(alloc_bare, 5000);
-    var bare_before = alloc_used();
+    var bare_before = heap_spent();
     var bi = 0;
     while (bi < 50) { check_command(alloc_bare, 5000); bi = bi + 1; }
-    assert_eq((alloc_used() - bare_before) / 50, 0,
+    assert_eq((heap_spent() - bare_before) / 50, 0,
       "a bare-name check_command allocates nothing per call either");
 
     # An argv longer than the static buffer is REFUSED, never truncated — a

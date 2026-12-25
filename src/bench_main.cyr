@@ -90,8 +90,8 @@ fn main() {
     # hook pointer is 0. Keeps span tracing from flooding the bench output and
     # inflating the timed init sections — zero per-call overhead.
     sakshi_set_emit_hook(0);
-    # Ahead of every mark below: each iteration rewinds the arena, and argonaut_init_new
-    # would otherwise reserve these inside an iteration, under a global that outlives it.
+    # Ahead of every timed loop: argonaut_init_new reserves the reactor's buffers on its
+    # first call only, so without this the first timed iteration would carry their cost.
     _reactor_reserve(64);
     println("=== Argonaut Benchmarks ===\n");
 

@@ -44,7 +44,9 @@ off.
   fail-closed **pre-exec hook** between fork and exec. **argonaut does not enforce the
   policy itself.**
   - The consumer registers the hook and applies the policy; kybernet does.
-  - With no hook registered, a service runs with PID 1's privileges.
+  - With no hook registered none of that policy applies. argonaut still sets the uid, gid and
+    groups a definition names, and the child exits 126 if it cannot. A service that names none
+    runs with PID 1's privileges.
 
 ## Layout
 

@@ -117,10 +117,10 @@ fn write_ipv4_octets(dst, ip) {
 # re-read on every call (still picks up fleet-management updates);
 # only the destination buffer is reused.
 
-var _etc_hosts_buf = 0;
+var _etc_hosts_buf[1025];    # 8,200 bytes: the 8 KB cap and the byte past it
 
 fn _etc_hosts_buf_ptr() {
-    return _etc_hosts_buf;
+    return &_etc_hosts_buf;
 }
 
 # ⚠ THE SCAN ALLOCATES NOTHING. 1.16.1 audit A-3.
@@ -220,10 +220,7 @@ fn hosts_scan(buf, n, host) {
 }
 
 fn lookup_etc_hosts(host) {
-    if (_etc_hosts_buf == 0) {
-        _etc_hosts_buf = alloc(8193);
-    }
-    var buf = _etc_hosts_buf;
+    var buf = &_etc_hosts_buf;
     # 2026-08-24 audit MEDIUM-4: `file_read_all` fills the buffer and returns
     # the byte count with NO truncation signal — a caller passing 8192 cannot
     # tell "the file is exactly 8192 bytes" from "the file is larger and I

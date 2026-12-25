@@ -1,7 +1,7 @@
 # cc3_readfile_cap.tcyr — regression test for the compiler's size limits
 # (READFILE, codebuf, tokens): libro's whole bundle compiles and runs.
-# Kept as a regression marker; the history is in docs/issues/cc3-readfile-cap.md
-# (closed).
+# Kept as a regression marker; the history is in
+# docs/development/issues/archived/cc3-readfile-cap.md (closed).
 
 # Core stdlib
 include "lib/string.cyr"

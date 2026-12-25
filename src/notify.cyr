@@ -181,8 +181,8 @@ fn notify_bind(path) {
     return fd;
 }
 
-# Shared recv buffer — allocated once on first call
-var _notify_recv_buf = 0;
+# Shared recv buffer, static: 1,024 bytes.
+var _notify_recv_buf[128];
 
 # pid_in_vec — linear membership test for tiny pid sets (running services).
 fn pid_in_vec(pids, pid) {
@@ -221,12 +221,9 @@ var _notify_rflags = 0;
 var _notify_rctrllen = 0;
 
 fn _notify_recvmsg(fd, ctrl, ctrllen) {
-    if (_notify_recv_buf == 0) {
-        _notify_recv_buf = alloc(1024);
-    }
     # iovec { base, len }
     var iov[16];
-    store64(&iov, _notify_recv_buf);
+    store64(&iov, &_notify_recv_buf);
     store64(&iov + 8, 1024);
     # msghdr { name, namelen, iov, iovlen, control, controllen, flags }
     var mh[56];
@@ -324,7 +321,7 @@ fn notify_try_recv_authenticated(fd, expected_pids) {
         return 0;
     }
     _notify_last = NOTIFY_RECV_OK;
-    return notify_parse(_notify_recv_buf, n);
+    return notify_parse(&_notify_recv_buf, n);
 }
 
 # Why the last outcome and the sender identity are exposed.

@@ -7,34 +7,299 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [1.21.0] — 2026-12-24
 
-**The console agnoshi starts after agnos-init.** Nothing owns the terminal. agnoshi 2.1.2 runs a
-session started with `/dev/null` on its stdio on `/dev/console`, which it opens itself with
-`O_NOCTTY`. As 1000:1000 it needs the console granted to its group, and kybernet's agnos-init does
-that (kybernet, unreleased after 1.12.0). But `default_services` ran agnos-init in BOOT_DESKTOP only,
-so on a BOOT_MINIMAL board nothing granted the console, and agnoshi exited 1 with EACCES.
+**cyrius 6.7.18 → 6.7.24, libro 2.11.3 → 2.15.0 and sigil 3.13.15 → 3.14.10, and the faults the move
+brought to light.**
+- **What argonaut keeps between calls no longer lives on the caller's `alloc()` heap** (LOW, see
+  Security). cyrius 6.7.19 lets a caller contain a library's allocations and take them back, and
+  argonaut's process table was one of the things it could take. What a call adds to an audit log or a
+  health tracker the caller already had outlives such a scope too.
+- **A failed disk write no longer costs the whole persistent audit log** (MEDIUM, see Security).
+- **argonaut boots without an invariant TSC**, so CI's PID-1 harness is never skipped any more.
+- **On a minimal board, agnos-init runs before the console agnoshi.**
+
+50 suites / 2,124 assertions, 0 failures, on x86_64 and under qemu-aarch64. The x86_64 binary
+shrinks 779,800 → 327,264 B, and most benchmarks take about half the time. Both are the
+toolchain's doing (see Binary and Performance).
+
+| | 1.20.0 | 1.21.0 | via |
+|---|---|---|---|
+| cyrius | 6.7.18 | **6.7.24** | `[package].cyrius` |
+| libro | 2.11.3 | **2.15.0** | `[deps.libro]` |
+| sigil | 3.13.15 | **3.14.10** | `[deps.sigil]` |
+| patra | 1.16.6 | **1.17.3** | stdlib fold (and libro's pin) |
+| sakshi | 2.5.10 | **2.7.1** | stdlib fold |
+| bayan | 1.11.1 | **1.11.7** | stdlib fold |
+
+### Breaking
+
+- **A consumer that compiles argonaut's `src/` needs cyrius ≥ 6.7.22 and libro ≥ 2.15.0.** 1.20.0
+  needed cyrius 6.7.9. argonaut now calls `sys_clock_gettime` and `sys_symlinkat` (cyrius 6.7.22),
+  and libro's `chain_rewind` (2.11.4) and `patrastore_has` (2.15.0). Migration: move both pins. A
+  root manifest's own libro tag wins over argonaut's, so one that names libro has to move it itself.
+  Measured: the tree builds on 6.7.22 and 6.7.23, and 6.7.21 refuses it with
+  `undefined function 'sys_clock_gettime'`.
+- **Behaviour: a persistent audit record the disk refused leaves the in-memory chain when the next
+  record is made.** `audit_log_record_persistent` still returns 0 for it. The chain carried it for
+  good before.
+- **Behaviour: after a refused record, `audit_log_record_persistent` also returns 0 while the store
+  cannot be read,** and so does its `_with_agent` form. Until it can be, argonaut does not know which
+  entry the next one must link to.
+- **Behaviour, from libro:**
+  - `audit_log_export_jsonl` and `audit_log_export_csv` return -1 at the first write that fails, and
+    stop there. They always returned 0.
+  - `audit_log_keygen`, `_mldsa` and `_hybrid` return 0 when the kernel gives them no random bytes.
+    They returned a key made of whatever was on the stack, which others could make too.
+    `audit_log_sign_snapshot` answers 0 for a key of 0, so a caller that signs with it sees the
+    refusal.
+
+### Security
+
+| Finding | Severity | Fix |
+|---|---|---|
+| A refused write lost the persistent audit log at the next boot | MEDIUM | `src/audit_ext.cyr` |
+| Kept state lived on the caller's heap | LOW | static storage or `fl_alloc`, throughout |
+
+**A refused write lost the persistent audit log.** `audit_persist` is off by default.
+- **What happened:** when the store refused a record, on a full disk for one, the entry stayed on the
+  in-memory chain. The next record that did reach the disk was linked to it. So the file held an
+  entry whose predecessor was not there, and at the next boot `audit_log_open_persistent` failed the
+  chain check and returned 0, and `argonaut_init_new` fell back to an in-memory log. Shown on 1.20.0:
+  store one record, refuse one, store one, and the log does not open again.
+- **Fixed:** before a new record is linked, an entry the store does not hold is taken off the chain.
+  A failed append does not say the entry is missing (its row can be written and only the sync fail),
+  so argonaut asks the store, and only a clear no takes the entry off.
+- **While the store cannot be read either,** there is no clear answer, and nothing is linked: the entry
+  stays pending, the new record is refused with 0 and an error on the trace, and the next one asks
+  again. When the store answers, the log goes on from the last entry it holds.
+
+**Kept state lived on the caller's heap.** cyrius 6.7.19 added `alloc_push`: a caller sends `alloc()`
+to an arena of its own, runs a library, and takes the arena back. argonaut keeps strings, buffers,
+pools and the process table between calls, and it took all of them from `alloc()`.
+- **What happened:** whatever the first call inside such a scope created was a pointer into the arena
+  afterwards. With the arena reused, 1.20.0 crashes in a command check, an HTTP check, an audit record,
+  the process table and the reactor. It gives wrong health messages, and it writes received datagrams
+  and `/etc/hosts` into memory that belongs to someone else. The process table holds the pids that
+  PID 1 waits for and signals.
+- **Reach:** no caller in this tree or in kybernet scopes the heap, hence LOW.
+- **Fixed:** the strings and fixed buffers are static, and the process table, the reactor's pools and
+  the HTTP request builder come from `fl_alloc`, which neither a scope nor `alloc_reset()` touches. The
+  process table is also cleared, not replaced, when it is started again.
+- **patra's own state** is kept the same way: its locks, spare pages and file table come from `alloc()`,
+  at `audit_ext_init` and at the first open. When either ran inside a scope that was taken back, the
+  next persistent log did not open, or the open waited for ever on a lock whose memory was somebody
+  else's. argonaut now makes both calls with `alloc()` sent to `fl_alloc`. An init that patra refused is
+  also tried again at the next call; it counted as done before.
+- **A log, a tracker or a history the caller already had.** Used inside a scope, what the call added
+  went with the scope: an entry of an in-memory log that retains or of a persistent one, the hash the
+  next record links to, the grown table of a health tracker or of a health history. With that memory
+  reused, 1.20.0 crashes at the next use of a log or a tracker, and a history loses its results and
+  writes into memory that belongs to someone else. These additions come from `fl_alloc` now, with a
+  copy of the service and agent names. The object itself stays where the caller made it, and so does
+  what the caller hands over: the Str of `audit_log_record_str`, a service's definition, a result
+  given to a history.
+- **At sixteen nested scopes,** the most cyrius allows, argonaut cannot open the one it uses for this,
+  and a record's memory is the caller's again.
+- **Out of memory** for the process table, a pool or the request builder ends the process with a message
+  and exit 1, as `vec_push` and `map_set` do.
+
+**Also from the dependencies:**
+- **Entry ids do not wait for the kernel's random pool** (libro 2.11.4). They are drawn with
+  `GRND_INSECURE`, and libro no longer exits 74 when the draw fails, which in PID 1 is a panic.
+- **An entry stamped on 29 February carries that date** (libro 2.15.0). It said `03-00`.
+- **A database whose `audit_entries` table is not libro's is refused** (libro 2.15.0). libro 2.14 and
+  earlier crashed on one, and `audit_log_open_persistent` runs at boot.
 
 ### Changed
 
 - **`default_services(BOOT_MINIMAL)`: daimon and agnoshi → daimon, agnos-init and agnoshi**, and the
   console agnoshi `depends_on` agnos-init, as the desktop one does through aethersafha. The minimal
   waves are `agnos-init,daimon | agnoshi`.
-- ⚠ **If agnos-init fails, the minimal agnoshi is not started**, as the compositor is not on a
-  desktop board. agnos-init fails only when it cannot make its directory layout; a device it cannot
-  grant is reported, not a failure. Before agnoshi 2.1.2, the minimal agnoshi read EOF at its first
-  prompt and exited, so no working shell is lost.
-- **agnos-init is built by one helper, `_agnos_init_service(mode)`**, for both modes. The desktop set,
-  its order and its waves are unchanged; `resolve_order` still pins them.
+  - **Why:** nothing owns the terminal. agnoshi 2.1.2 runs a session started with `/dev/null` on its
+    stdio on `/dev/console`, which it opens itself with `O_NOCTTY`. As 1000:1000 it needs the console
+    granted to its group, and kybernet's agnos-init does that (kybernet, after its 1.12.0).
+    `default_services` ran agnos-init in BOOT_DESKTOP only, so on a BOOT_MINIMAL board nothing granted
+    the console, and agnoshi exited 1 with EACCES.
+  - ⚠ **If agnos-init fails, the minimal agnoshi is not started**, as the compositor is not on a
+    desktop board. agnos-init fails only when it cannot make its directory layout; a device it cannot
+    grant is reported, not a failure. Before agnoshi 2.1.2, the minimal agnoshi read EOF at its first
+    prompt and exited, so no working shell is lost.
+  - **agnos-init is built by one helper, `_agnos_init_service(mode)`**, for both modes. The desktop
+    set, its order and its waves are unchanged; `resolve_order` still pins them.
+- **argonaut boots on a machine without an invariant TSC.** sakshi before 2.6 ended the process at its
+  first event there, and init exiting is a kernel panic. That is every guest under qemu's TCG, and any
+  virtual machine that does not pass the bit through. sakshi now reads its reference clock instead.
+  The 1.20.0 initramfs panics under KVM with `-invtsc` and under TCG; this one passes the harness in
+  both.
+- **`ag_sys_clock_gettime` and `ag_sys_symlinkat` forward to the stdlib's `sys_clock_gettime` and
+  `sys_symlinkat`**, and argonaut calls those itself. `qemu -strace` shows the same system calls with
+  the same arguments, on x86_64 and aarch64. 6.7.24 still wraps none of `getsockopt`, `getsid`,
+  `setpgid`, `prlimit64` and `pidfd_send_signal`, so those stay in `src/syscall_compat.cyr`.
+- **The pins:** `cyrius.cyml` and `qemu/helpers/cyrius.cyml`. Every resolved library equals its
+  upstream tag byte for byte. sigil is one patch above libro's pin (3.14.9): 3.14.10 changes Windows
+  builds only, and with either tag argonaut's x86_64 and aarch64 binaries are the same bytes. Every
+  resolve prints a note that says which one it took.
+- **`cyrius.lock`, regenerated from scratch**, 69 → 64 files: `lib/alloc_scope.cyr` and `lib/cpuid.cyr`
+  are new, and bayan's seven `lib/unicode/` files are gone.
+- **Duplicate-fn warnings in the main build: 23 → 15.** `sigil-argon2` and `sigil-mldsa` both carry
+  sigil's scaffolding. All 15 bodies are identical at 3.14.10, so the binding changes nothing.
+- **The qemu L3 helper is re-cut under 6.7.24:** 15,080 → 8,632 B. Its vendored `qemu/helpers/lib/`
+  follows, with one new file, `alloc_scope.cyr`.
+- **`LICENSE`'s notice says "version 3 of the License only"**, as the manifest (`GPL-3.0-only`) always
+  did. It said "or (at your option) any later version".
+
+### Audited — the 6.7.19–6.7.24 changes that alter what already-compiling code computes
+
+The changes in cyrius's migration notes were listed, and `src/`, `tests/`, `docs/examples/` and
+`qemu/helpers/` scanned for each shape, with comments and string literals stripped.
+
+| Change | argonaut |
+|---|---|
+| `alloc_push` can move a library's `alloc()` to the caller's arena | The finding above |
+| `vec_push_a`, `map_set_a` and builders free the buffer they outgrow, through the allocator they are given | 1.20.0 called no `_a` form. The kept tables grow only through the allocator that made them |
+| A vec can grow in place | Nothing compares a vec's data pointer to detect growth |
+| `fl_alloc` can hand out used memory above 4 KB too | Every field of a kept record is written before it is read; five suites now run with the freelist's poison mode on |
+| `alloc_used()` reads lower for the same work | Only tests use it, for differences |
+| A malformed document makes `json_parse` return 0 | Only `serde.tcyr` parses JSON, and its inputs are well formed |
+| `argv(n)` past the end is 0; thread handles end at the join; `f64_min` with a NaN; float operands; regex group numbers; `iso8601_parse`; `str_replace_all`; `str_join`; `chan_new`; `mutex_lock(0)`; `proc_kill_tree(1)` | None is used |
+| New public stdlib names | argonaut defines none of them |
 
 ### Tests
 
-49 suites, **1,969 assertions** (from 1,964), 0 failures. The three changed suites also pass under
-qemu-aarch64.
-- **types_b:** the minimal set is 3 services. agnos-init is in it, as a oneshot, and the minimal
-  agnoshi depends on it.
-- **identity:** the minimal agnos-init stays root.
-- **resolve_order:** the minimal waves are pinned to `agnos-init,daimon|agnoshi`.
+**49 → 50 suites, 1,964 → 2,124 assertions.**
+- **`alloc_scope.tcyr` (new, 112), 16 groups.**
+  - Ten use something argonaut keeps inside a scope, nearly all of them for the first time, take the
+    scope back, fill its memory with other data and use argonaut again. The answer has to be right
+    and the memory untouched. One of the ten does it across `alloc_reset()`. The persistent log's
+    group runs each of its six cases in a process of its own, because patra's state is made once.
+  - Four start with a log, a tracker, a history or an init that is there before the scope, use it
+    inside, and use it again after.
+  - Against 1.20.0's source, built by 6.7.24, these fourteen all fail, nine of them with SIGSEGV.
+  - One refuses the blocks of the process table, the reactor's pools and the HTTP request, one after
+    the other: the process has to end with the message and exit 1, never crash. One checks that
+    argonaut closes only the scopes it opened.
+- **`audit_findings` (+37):** the refused record three ways: one the store does not hold, one it holds
+  although the append reported failure, and records refused while the store can be neither written nor
+  read, after which the log goes on and opens again.
+- **`audit_extended` (+5):** an export to `/dev/full` answers -1.
+- **The allocation gates count both heaps.** `reactor_spend`, `harden_core`, `harden_net` and
+  `health_exec` require that a path spends nothing, by `alloc_used()`. That does not see `fl_alloc`,
+  where the kept state is now, so they use `heap_spent` (`tests/test_header.cyr`), which adds the
+  freelist's live blocks. `reactor_spend` checks that the count works (+1).
+- **types_b, identity, resolve_order:** the minimal set is 3 services, agnos-init is in it as a oneshot
+  that stays root, the minimal agnoshi depends on it, and the minimal waves are pinned (+5).
+- **Three suites ended in a literal `syscall(60, …)`**, which is `exit` on x86_64 only. They use
+  `SYS_EXIT`.
+- **Mutation-checked, in two rounds:** 57 mutants, then 32 of the code the review below added, each built
+  to a binary that differs, and every one fails a suite. Nine of the first round passed the first
+  version of the tests, and each is held by an assertion now.
+- **`spawn_env_files` removes its last fixture.** It left one file in `/tmp` on every run.
+
+### CI
+
+- **The `qemu-pid1` job is never skipped.** It ran only where the runner had KVM and an invariant TSC.
+  Now both scripts use KVM when `/dev/kvm` is usable and TCG when it is not, with a longer timeout,
+  and the job fails if either script does. Checked here with KVM, and in a sandbox without `/dev/kvm`.
+- **A suite with ten failures no longer counts as passed.** The loops over the suites looked for
+  `0 failed` in the summary line, which `10 failed` holds as well. They look for `, 0 failed` now, in
+  `ci.yml`, `release.yml` and `scripts/aarch64-sweep.sh`.
+- **`qemu/pid1-harness-test.sh` no longer misses a marker that is there.** It searched with
+  `echo … | grep -q` under `pipefail`: grep ends at the match, `echo` can then end on SIGPIPE, and the
+  test came out false. A good run could fail that way, now and then on a busy machine and every time
+  with a long log. A bad run could not pass.
+
+### Performance
+
+**The bench gate: faster, and the toolchain is the cause.** The host carried load 45 to 90 from unrelated
+work, so `1.21.0-toolchain` in `bench-history.csv` is not a quiet baseline. A 20-round alternating A/B
+of three bench binaries, pinned to one core. The middle column is 1.20.0's source and dependencies built
+by 6.7.24:
+
+| Bench (µs, median) | 1.20.0 | 1.20.0 on 6.7.24 | 1.21.0 |
+|---|---:|---:|---:|
+| init_new_desktop | 52.639 | 26.724 | 27.453 |
+| init_new_minimal | 16.622 | 5.511 | 7.456 |
+| init_new_edge | 13.419 | 5.028 | 5.440 |
+| resolve_order_chain_50 | 261.076 | 99.084 | 93.229 |
+| resolve_order_chain_100 | 528.832 | 194.481 | 189.550 |
+| resolve_waves_desktop | 33.736 | 13.146 | 12.317 |
+| plan_shutdown_reboot | 38.352 | 15.997 | 15.489 |
+| generate_unit | 9.527 | 4.616 | 4.696 |
+| mark_all_steps_complete | 62.355 | 36.131 | 35.078 |
+| audit_log_record | 7.379 | 4.871 | 4.745 |
+
+- All 29 medians fall from 1.20.0 to 1.21.0, by 9 to 64 %.
+- **1.21.0's own changes are neutral:** from the middle column to the last, every interquartile range
+  overlaps but one. `init_new_minimal` goes from 5.5 to 7.5 µs, because BOOT_MINIMAL has a third
+  service now.
+- **What keeping a record past the caller's scope costs** (25 alternating runs, minima): a failure
+  counted by a health tracker takes 63 ns (1.20.0: 104), and a record into an in-memory log that
+  retains 4.8 µs (6.3), 0.8 µs of it for the freelist and the copy of the name. A streaming log, the
+  default, does not pay it.
+- The micros below 1 µs move more with the host's load than with the code. Take the next baseline on a
+  quiet host.
+
+### Binary
+
+- **x86_64: 779,800 → 327,264 B** (−58 %). The 1.20.0 tree with its own dependencies, built by each
+  newer cyrius, gives 538,680 B at 6.7.19 (bayan's Unicode tables shrink), 404,672 at 6.7.20 (the
+  code shrinks), 310,784 at 6.7.21 (globals and literals that only dead code reads are dropped) and
+  314,896 at 6.7.24. The new libro and sigil add 8,120 B, and argonaut's own changes 4,248. Each step
+  includes padding to a 4 KB page.
+- **aarch64: 2,188,552 → 1,384,032 B.** The native compiler, run under qemu, emits the same bytes as
+  the cross-build.
+- **bayan's Unicode tables are out of the binary.** 1.16.3 took on about 307 KB of them, which the
+  roadmap had as gated on sigil or cyrius.
+- **Dead-code floor:** 3,226 unreachable fns and 780,920 B eliminated on x86_64; 3,224 and 961,852 B
+  NOPed on aarch64.
+- **`cyrius capacity`:** `fn_table` 4,167 / 131,072, `string_data` 71,217 / 2,097,152.
+
+### Documentation
+
+- **Both closed issue files moved to `docs/development/issues/archived/`:** `cc3-readfile-cap.md`, from
+  `docs/issues/`, and `2026-05-11-edgebootconfig-deployment-paths.md`. No issue is open.
+- **Architecture note 002** describes KVM and TCG as they now are, and **note 005** says that kybernet
+  measures and caps PCR 15 since its 1.11.0.
+- **The roadmap** drops the Unicode-tables item and kybernet's two finished ones, and its pin checklist
+  has the new floor.
+- **CONTRIBUTING and CLAUDE.md** have the rule for what a global may keep.
+- **What happens with no pre-exec hook** is described as it has been since 1.20.0: the spawn child sets
+  the uid, gid and groups the definition names, and exits 126 if it cannot. The README, SECURITY,
+  CLAUDE.md, the security posture, the compliance table, the roadmap and three ADRs said that every
+  service ran with PID 1's privileges, or as root, and the feature-gap table that argonaut had no uid
+  field. ADR-013 has an amendment.
+- **SECURITY's table of supported versions** names 1.21.x. It stopped at 1.17.x, and said that kybernet
+  pins 1.15.6; its 1.12.0 pins 1.20.0.
+- **The quickstart and the overview** no longer say that argonaut declares sigil at libro's tag, and
+  **CLAUDE.md** no longer says that CI skips the PID-1 harness.
+
+### Closeout pass (CLAUDE.md, before a minor)
+
+- **Full test suite:** 50 / 50 and 2,124 assertions, on x86_64 and under qemu-aarch64.
+- **Benchmark snapshot, dead-code floor:** above.
+- **Refactor pass:** one set of helpers (`_kept_vec`, `_kept_push`, `_kept_map_set`, `_kept_records`)
+  for what the supervisor keeps.
+- **Code review** of the whole diff, twice.
+  - The first found a fault in its own tests: `fl_live_count()` counts only blocks taken in the
+    freelist's poison mode, so the first version of the leak checks compared 0 with 0. A mutant that
+    leaked a table on every start survived, which is what showed it.
+  - The second found the first repairs incomplete: two records refused while the store could not be read
+    still lost the log, and patra's state, a log and a tracker used inside a scope still went with it.
+- **Cleanup sweep:** comments that named allocations that are gone, and two that called sigil's
+  allocating Argon2 wrapper unsafe for PID 1, which sigil has since repaired.
+- **Security re-scan:** no new system call and no new input surface.
+- **Clean build:** `rm -rf build lib && cyrius deps && CYRIUS_DCE=1 cyrius build --check-lib-sync`.
+  `qemu/boot-test.sh` and `qemu/pid1-harness-test.sh` pass.
+
+### Downstream: kybernet
+
+A scratch copy of kybernet's tree (1.12.0 and its unreleased work), on cyrius 6.7.24 with libro 2.15.0
+and agnostik 2.0.1, builds against this tree (561,352 B), and its unit suite passes, 1,098 / 1,098.
+- ⚠ **That run used sigil 3.14.8.** From 3.14.9, sigil's `sigil-mldsa` and `sigil-tpm` bundles both
+  declare the constant `_SIGIL_LOG_MAX`, and cyrius refuses a build that includes both, as kybernet's
+  does. argonaut includes only the first.
+- kybernet's boot gates were not run.
 
 ## [1.20.0] — 2026-11-02
 

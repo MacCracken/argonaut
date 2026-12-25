@@ -68,6 +68,9 @@ include "src/init.cyr"
 # Helpers
 # =========================================================================
 
+# Bytes from alloc() plus the blocks fl_alloc has out, as tests/test_header.cyr's heap_spent.
+fn heap_spent() { return alloc_used() + fl_live_count(); }
+
 # /tmp/argonaut-harden-<pid>-<suffix>, as a Str.
 fn _tmp_path(suffix) {
     var sb = str_builder_new();
@@ -506,9 +509,9 @@ fn test_c6() {
     init_poll_health(init, tracker);
     init_poll_health(init, tracker);
 
-    var b1 = alloc_used();
+    var b1 = heap_spent();
     var res = init_poll_health(init, tracker);
-    var tick_cost = alloc_used() - b1;
+    var tick_cost = heap_spent() - b1;
     assert_eq(vec_len(res), 1, "c6: the tick returned its one probe result");
     assert_eq(load64(vec_get(res, 0) + 16), 1, "c6: and it passed");
     assert_eq(tick_cost, 0, "c6: a due-probe tick allocates nothing (1.19.0: its result comes from the pool)");
@@ -518,9 +521,9 @@ fn test_c6() {
     var nfd = init_notify_bind(init, npath);
     assert(nfd >= 0, "c6: notify socket bound");
     init_poll_health(init, tracker);
-    var b2 = alloc_used();
+    var b2 = heap_spent();
     init_poll_health(init, tracker);
-    var drain_cost = alloc_used() - b2;
+    var drain_cost = heap_spent() - b2;
     assert_eq(drain_cost, 0, "c6: the notify drain allocates no per-tick pid set");
     sys_close(nfd);
     store64(init + 48, 0 - 1);
@@ -530,9 +533,9 @@ fn test_c6() {
     # for any lazily-created empty result).
     managed_svc_set_state(ms, STATE_STOPPED);
     init_poll_health(init, tracker);
-    var b3 = alloc_used();
+    var b3 = heap_spent();
     init_poll_health(init, tracker);
-    assert_eq(alloc_used() - b3, 0, "c6: an idle tick allocates nothing");
+    assert_eq(heap_spent() - b3, 0, "c6: an idle tick allocates nothing");
     managed_svc_set_state(ms, STATE_RUNNING);
     init_stop_service(init, "c6-svc", 2000);
     if (process_alive(p) == 1) { _kill_reap(p); }
@@ -883,6 +886,7 @@ fn test_p2() {
 
 fn main() {
     alloc_init();
+    fl_poison_enable();
     # C-4 first, while this process has no other children to confuse the
     # "child is gone" check.
     test_c4();

@@ -324,6 +324,101 @@ fn main() {
     audit_log_close_persistent(pal_test);
     sys_unlink(str_data(str_from("/tmp/argonaut_closeout_m2.patra")));
 
+    test_group("persist-failed-append-leaves-no-gap");
+
+    # 1.21.0: a record the store refused used to stay on the chain, so the next stored
+    # one was linked to an entry that is not on disk and the log never opened again.
+    var gap_path = str_from("/tmp/argonaut_gap.patra");
+    sys_unlink(str_data(gap_path));
+    var gap = audit_log_open_persistent(gap_path);
+    assert(gap != 0, "gap: opened");
+    assert(audit_log_record_persistent(gap, "svc-gap", EVT_STARTING) != 0, "gap: the first record is stored");
+    _audit_ext_test_force_disk_fail(gap, 1);
+    assert_eq(audit_log_record_persistent(gap, "svc-gap", EVT_STARTED), 0, "gap: the second is refused");
+    assert_eq(audit_log_record_persistent(gap, "svc-gap", EVT_STOPPING), 0, "gap: and the third");
+    assert_eq(chain_len(pal_chain(gap)), 2, "gap: the chain carries the last refused one only");
+    _audit_ext_test_force_disk_fail(gap, 0);
+    assert(audit_log_record_persistent_with_agent(gap, "svc-gap", EVT_STOPPED_OK, "agent") != 0,
+      "gap: the fourth is stored");
+    assert_eq(chain_len(pal_chain(gap)), 2, "gap: in the refused one's place");
+    assert_eq(load64(gap + 32), 0, "gap: and the store is not asked about it again");
+    assert_eq(audit_log_verify_persistent(gap), 1, "gap: the chain in memory verifies");
+    audit_log_close_persistent(gap);
+    gap = audit_log_open_persistent(gap_path);
+    assert(gap != 0, "gap: the log opens again");
+    if (gap != 0) {
+        var ge = chain_entries(pal_chain(gap));
+        assert_eq(vec_len(ge), 2, "gap: with the two stored records");
+        assert_eq(str_eq_cstr(entry_action(vec_get(ge, 0)), "Starting"), 1, "gap: the first");
+        assert_eq(str_eq_cstr(entry_action(vec_get(ge, 1)), "Stopped(0)"), 1, "gap: and the fourth");
+
+        # An append that failed after its row was written: the store holds the entry, so
+        # it stays on the chain and the next record is linked to it.
+        var kept = audit_log_record_persistent(gap, "svc-gap", EVT_RESTARTING);
+        assert(kept != 0, "gap: a record is stored");
+        store64(gap + 32, kept);
+        assert(audit_log_record_persistent(gap, "svc-gap", EVT_STARTED) != 0, "gap: and one after it");
+        assert_eq(chain_len(pal_chain(gap)), 4, "gap: an entry the store holds is not taken off");
+        audit_log_close_persistent(gap);
+        gap = audit_log_open_persistent(gap_path);
+        assert(gap != 0, "gap: and the log still opens");
+        if (gap != 0) {
+            assert_eq(chain_len(pal_chain(gap)), 4, "gap: with all four");
+            audit_log_close_persistent(gap);
+        }
+    }
+    sys_unlink(str_data(gap_path));
+
+    test_group("persist-unreadable-store-refuses-records");
+
+    # 1.21.0: a refused record is settled by asking the store whether it holds the entry. A
+    # disk that takes no write may answer no read either, and then nobody knows what the
+    # next record must link to. Two records made in that state used to leave the same gap.
+    # The store's descriptor is a directory's meanwhile: every read and write of it fails.
+    sys_unlink(str_data(gap_path));
+    var blind = audit_log_open_persistent(gap_path);
+    assert(blind != 0, "blind: opened");
+    assert(audit_log_record_persistent(blind, "svc-gap", EVT_STARTING) != 0, "blind: the first record is stored");
+    var db_fd = load64(load64(pal_store(blind)) + DB_FD);
+    var db_keep = sys_dup(db_fd);
+    var not_a_file = sys_open("/", 0, 0);
+    sys_dup2(not_a_file, db_fd);
+    assert_eq(audit_log_record_persistent(blind, "svc-gap", EVT_STARTED), 0, "blind: the second is refused");
+    var pending = load64(blind + 32);
+    assert(pending != 0, "blind: and pending");
+    assert_eq(patrastore_has(pal_store(blind), pending), -1, "blind: the store cannot say whether it holds it");
+    assert_eq(audit_log_record_persistent(blind, "svc-gap", EVT_STOPPING), 0, "blind: the third is refused");
+    assert_eq(audit_log_record_persistent_with_agent(blind, "svc-gap", EVT_STOPPING, "agent"), 0,
+      "blind: and the fourth, with an agent");
+    assert_eq(load64(blind + 32), pending, "blind: the second is still the pending one");
+    assert_eq(chain_len(pal_chain(blind)), 2, "blind: and nothing was linked to it");
+    sys_dup2(db_keep, db_fd);
+    var after_blind = audit_log_record_persistent(blind, "svc-gap", EVT_STOPPED_OK);
+    assert(after_blind != 0, "blind: once it can be read, the fifth is stored");
+    assert_eq(chain_len(pal_chain(blind)), 2, "blind: in the refused one's place");
+
+    # The same, for an entry whose row was written before the append reported failure.
+    store64(blind + 32, after_blind);
+    sys_dup2(not_a_file, db_fd);
+    assert_eq(audit_log_record_persistent(blind, "svc-gap", EVT_STARTING), 0, "blind: the sixth is refused");
+    sys_dup2(db_keep, db_fd);
+    assert(audit_log_record_persistent(blind, "svc-gap", EVT_STARTED) != 0, "blind: the seventh is stored");
+    assert_eq(chain_len(pal_chain(blind)), 3, "blind: after the fifth, which the store holds");
+    sys_close(db_keep);
+    sys_close(not_a_file);
+    audit_log_close_persistent(blind);
+    blind = audit_log_open_persistent(gap_path);
+    assert(blind != 0, "blind: the log opens again");
+    if (blind != 0) {
+        var be = chain_entries(pal_chain(blind));
+        assert_eq(vec_len(be), 3, "blind: with the three stored records");
+        assert_eq(str_eq_cstr(entry_action(vec_get(be, 0)), "Starting"), 1, "blind: the first");
+        assert_eq(str_eq_cstr(entry_action(vec_get(be, 1)), "Stopped(0)"), 1, "blind: the fifth");
+        assert_eq(str_eq_cstr(entry_action(vec_get(be, 2)), "Started"), 1, "blind: and the seventh");
+        audit_log_close_persistent(blind);
+    }
+    sys_unlink(str_data(gap_path));
+
     test_group("closeout-medium3-persist-tamper-rejected");
 
     # MEDIUM-3: open must verify chain integrity on replay. Build a

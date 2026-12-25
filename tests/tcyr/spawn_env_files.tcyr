@@ -246,6 +246,7 @@ fn main() {
     sys_unlink(str_data(fb));
     sys_unlink(str_data(fbig));
     sys_unlink(str_data(ffifo));
+    sys_unlink(str_data(fnul));
     return assert_summary();
 }
 var r = main();

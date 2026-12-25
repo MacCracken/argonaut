@@ -7,6 +7,9 @@
 # require exactly 0 once the lazy caches exist, on a count of events, because the
 # paths run for the life of the system.
 #
+# heap_spent (tests/test_header.cyr) counts both heaps, and needs the freelist's poison mode,
+# which main turns on. The first group checks that it counts.
+#
 # The results are reused until the next call, so the other half of each test is
 # that reuse did not mix them up: two exits in one sweep are two results, and the
 # fields of a reused action are the ones this event set.
@@ -72,6 +75,7 @@ fn rs_health_tick(init, tracker, pass_ms, fail_ms) {
 
 fn main() {
     alloc_init();
+    fl_poison_enable();
     proc_table_init();
 
     var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
@@ -102,6 +106,7 @@ fn main() {
     # with timing cannot be told from a leak by a consumer watching its arena.
     var nsvc = map_count(load64(init + 16));
     assert_eq(nsvc, 18, "reserve: the services are registered, past vec_new's 16");
+    assert(fl_live_count() >= nsvc, "reserve: and the blocks kept are counted");
     assert_eq(vec_len(_hc_pool), nsvc, "reserve: one probe result per service");
     assert_eq(vec_len(_reap_pool), nsvc, "reserve: one reap record per service");
     assert_eq(vec_len(_rr_pool), nsvc, "reserve: one reap result per service");
@@ -118,13 +123,13 @@ fn main() {
     var first = rs_reap(init);
     assert(first != 0, "crash: first exit reaped");
     for (var w = 0; w < RS_WARM; w = w + 1) { rs_crash_cycle(init); }
-    var b = alloc_used();
+    var b = heap_spent();
     var ok = 1;
     for (var c = 0; c < RS_CYCLES; c = c + 1) {
         if (rs_crash_cycle(init) != 1) { ok = 0; }
     }
     assert_eq(ok, 1, "crash: every cycle reaped one exit");
-    assert_eq(alloc_used() - b, 0, "crash: an exit and a restart spend nothing");
+    assert_eq(heap_spent() - b, 0, "crash: an exit and a restart spend nothing");
 
     # A reused record carries this event's fields, not the last one's.
     assert(init_restart_service(init, "rs-crash", 1000) > 0, "crash: restart for the fields");
@@ -197,9 +202,9 @@ fn main() {
     assert_eq(load8(canary), 77, "trace: a 1,000-byte name stays inside the buffer");
     assert_eq(load8(&_TRACE_MSG + 399), 120, "trace: the name is kept to the cap");
     assert_eq(load8(&_TRACE_MSG + 400), 32, "trace: and stops there");
-    var tb0 = alloc_used();
+    var tb0 = heap_spent();
     for (var tr = 0; tr < 20; tr = tr + 1) { _init_trace_state("rs-trace", STATE_RUNNING); }
-    assert_eq(alloc_used() - tb0, 0, "trace: composing the line spends nothing");
+    assert_eq(heap_spent() - tb0, 0, "trace: composing the line spends nothing");
 
     test_group("two-exits-in-one-sweep");
     assert(init_start_service(init, "rs-twin-a") > 0, "twins: a started");
@@ -231,24 +236,24 @@ fn main() {
     assert_eq(str_eq_cstr(vec_get(k0, 0), "rs-wd"), 1, "wd: it names the service");
     init_reap_services(init);
     for (var ww = 0; ww < RS_WARM; ww = ww + 1) { rs_watchdog_cycle(init); }
-    b = alloc_used();
+    b = heap_spent();
     ok = 1;
     for (var wc = 0; wc < RS_CYCLES; wc = wc + 1) {
         if (rs_watchdog_cycle(init) != 1) { ok = 0; }
     }
     assert_eq(ok, 1, "wd: every cycle killed one service");
-    assert_eq(alloc_used() - b, 0, "wd: a watchdog kill and its restart spend nothing");
+    assert_eq(heap_spent() - b, 0, "wd: a watchdog kill and its restart spend nothing");
 
     test_group("stop-and-start");
     assert(init_start_service(init, "rs-stop") > 0, "stop: first start");
     for (var sw = 0; sw < RS_WARM; sw = sw + 1) { rs_stop_cycle(init); }
-    b = alloc_used();
+    b = heap_spent();
     ok = 1;
     for (var sc = 0; sc < RS_CYCLES; sc = sc + 1) {
         if (rs_stop_cycle(init) != 1) { ok = 0; }
     }
     assert_eq(ok, 1, "stop: every cycle stopped and started");
-    assert_eq(alloc_used() - b, 0, "stop: a stop and a start spend nothing");
+    assert_eq(heap_spent() - b, 0, "stop: a stop and a start spend nothing");
 
     test_group("health-ticks");
     assert(init_start_service(init, "rs-pass") > 0, "health: passing service started");
@@ -257,13 +262,13 @@ fn main() {
     var pass_ms = init_get_service(init, "rs-pass");
     var fail_ms = init_get_service(init, "rs-fail");
     for (var hw = 0; hw < RS_WARM; hw = hw + 1) { rs_health_tick(init, tracker, pass_ms, fail_ms); }
-    b = alloc_used();
+    b = heap_spent();
     ok = 1;
     for (var ht = 0; ht < 100; ht = ht + 1) {
         if (vec_len(rs_health_tick(init, tracker, pass_ms, fail_ms)) != 2) { ok = 0; }
     }
     assert_eq(ok, 1, "health: every tick probed both services");
-    assert_eq(alloc_used() - b, 0, "health: a hundred ticks, a pass and a failure each, spend nothing");
+    assert_eq(heap_spent() - b, 0, "health: a hundred ticks, a pass and a failure each, spend nothing");
     assert_eq(vec_len(_hc_pool), nsvc, "health: and the pool never grew");
 
     var res = rs_health_tick(init, tracker, pass_ms, fail_ms);

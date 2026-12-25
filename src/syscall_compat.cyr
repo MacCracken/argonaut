@@ -27,10 +27,10 @@
 # equivalents (including argument fixups). Two consequences:
 #
 #   (a) Some raw x86 numbers already work on aarch64 (0/1 read/write, 7 poll,
-#       41 socket, 42 connect, 49 bind, 54 setsockopt, 55 getsockopt, 72 fcntl,
-#       228 clock_gettime). They are still spelled out explicitly below or
-#       routed through a `sys_*` wrapper — relying on an undocumented compat
-#       ladder is exactly the fragility audit rule 1 exists to remove.
+#       41 socket, 42 connect, 49 bind, 54 setsockopt, 55 getsockopt, 72 fcntl).
+#       They are still spelled out explicitly below or routed through a `sys_*`
+#       wrapper — relying on an undocumented compat ladder is exactly the
+#       fragility audit rule 1 exists to remove.
 #
 #   (b) An aarch64-NATIVE number can be CLAIMED by that ladder as an x86 source
 #       number and rewritten out from under you. `73` is the live example:
@@ -43,9 +43,9 @@
 # the actual kernel entry under `qemu-aarch64 -strace`. Re-verify that way
 # before changing one; a wrong number here is silent on x86 and fatal on ARM.
 #
-# sendto and fcntl are not gaps. argonaut calls the stdlib's `sys_sendto` and
-# `sys_fcntl`, which dispatch through `SYS_SENDTO` (x86 44 / aarch64 206) and
-# `SYS_FCNTL` (x86 72 / aarch64 25).
+# sendto, fcntl, clock_gettime and symlinkat are not gaps. argonaut calls the
+# stdlib's `sys_sendto`, `sys_fcntl`, `sys_clock_gettime` and `sys_symlinkat`
+# (the last two since cyrius 6.7.22), which dispatch per target.
 
 # getsockopt(fd, level, optname, optval, optlen) — SO_ERROR readback after a
 # non-blocking connect. No stdlib wrapper: the stdlib has `sys_setsockopt` on
@@ -80,15 +80,10 @@ fn ag_sys_poll(fds, nfds, timeout_ms): i64 {
     return sys_ppoll(fds, nfds, &ts, 0, 8);
 }
 
-# clock_gettime(clockid, timespec) — backs now_ms / monotonic_ms.
-# x86_64 228 (native) / aarch64 113 (native, ladder-safe).
+# clock_gettime(clockid, timespec) — the stdlib's `sys_clock_gettime`, under the
+# name argonaut had for it before cyrius 6.7.22 wrapped the call.
 fn ag_sys_clock_gettime(clockid, ts): i64 {
-    #ifdef CYRIUS_ARCH_X86
-    return syscall(228, clockid, ts);
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    return syscall(113, clockid, ts);
-    #endif
+    return sys_clock_gettime(clockid, ts);
 }
 
 # setpgid(pid, pgid) — puts a timed child in its own process group, so a
@@ -103,17 +98,10 @@ fn ag_sys_setpgid(pid, pgid): i64 {
     #endif
 }
 
-# symlinkat(target, newdirfd, linkpath) — the native tmpfiles applier creates a
-# link relative to a directory fd it reached without following any symlink
-# (1.16.2). The stdlib has `sys_symlink`, which is AT_FDCWD only.
-# x86_64 266 (native) / aarch64 36 (native, ladder-safe).
+# symlinkat(target, newdirfd, linkpath) — the stdlib's `sys_symlinkat`, under the
+# name argonaut had for it before cyrius 6.7.22 wrapped the call.
 fn ag_sys_symlinkat(target, newdirfd, linkpath): i64 {
-    #ifdef CYRIUS_ARCH_X86
-    return syscall(266, target, newdirfd, linkpath);
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    return syscall(36, target, newdirfd, linkpath);
-    #endif
+    return sys_symlinkat(target, newdirfd, linkpath);
 }
 
 # prlimit64(pid, resource, new_limit, old_limit) — fork_exec_service applies a

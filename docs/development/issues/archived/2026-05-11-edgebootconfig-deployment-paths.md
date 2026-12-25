@@ -8,7 +8,7 @@
 `execute_edge_boot(config, root_device, hash_device, root_hash, luks_device)` has always
 taken the deployment paths as parameters, and kybernet keeps the paths and its expected
 PCR values in its own config. The real blocker was the edge-boot exec path, fixed in
-argonaut 1.13.2 (CHANGELOG [1.13.2]). Kept as a historical record.
+argonaut 1.13.2 (CHANGELOG [1.13.2]). Kept as a historical record; archived 2026-12-24 (1.21.0).
 
 ## Summary
 
@@ -184,6 +184,6 @@ key source) and an expected-PCR baseline vec landing in the struct.
 - [ ] `to_json` / `from_json` round-trip for the extended shape
 - [ ] No agnosys / cyrius pin movement; argonaut-internal cut
 
-See [`docs/development/issues/2026-05-11-edgebootconfig-deployment-paths.md`](2026-05-11-edgebootconfig-deployment-paths.md).
+See [`docs/development/issues/archived/2026-05-11-edgebootconfig-deployment-paths.md`](2026-05-11-edgebootconfig-deployment-paths.md).
 Filed by kybernet 1.2.0; unblocks kybernet 1.2.1.
 ```

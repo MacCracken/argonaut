@@ -1,0 +1,835 @@
+# alloc_scope.tcyr — what argonaut keeps between calls does not live in the caller's scope.
+#
+# Since cyrius 6.7.19 a caller can contain what a library allocates: alloc_push(al) sends
+# every alloc() to an arena until alloc_pop(), and resetting the arena takes it all back.
+# argonaut keeps strings, buffers, pools and the process table between calls. One of those
+# made by the first call, inside such a scope, was a pointer into the arena afterwards, and
+# the next call read or wrote whatever the arena held by then.
+#
+# Most groups make the FIRST use inside a scope, reset the arena, fill it with other
+# data, and use argonaut again. The second answer has to be right, and the arena's new
+# contents have to be untouched: a stale buffer that still "works" is one that wrote there.
+# The last ones start before the scope: an audit log, a health tracker, a health history or an
+# init the caller already had is used inside the scope and again after it.
+#
+# What is kept comes from fl_alloc instead, so the first group refuses the blocks of the
+# process table, the reactor's pools and the HTTP request.
+include "tests/test_header.cyr"
+
+var SC_BYTES = 262144;
+var SC_FILL = 0x5A5A5A5A5A5A5A5A;
+var _sc_al = 0;
+var _sc_block = 0;
+
+fn sc_open() {
+    if (_sc_al == 0) { _sc_al = arena_allocator(SC_BYTES); }
+    reset_via(_sc_al);
+    assert_eq(alloc_push(_sc_al), 0, "scope: opened");
+    return 0;
+}
+
+# End the scope, take its memory back and give all of it to someone else.
+fn sc_close() {
+    alloc_pop();
+    reset_via(_sc_al);
+    _sc_block = alloc_via(_sc_al, SC_BYTES);
+    assert(_sc_block != 0, "scope: its memory was handed out again");
+    memset(_sc_block, 0x5A, SC_BYTES);
+    return 0;
+}
+
+# 1 if nobody has written to the arena since sc_close.
+fn sc_untouched() {
+    var ok = 1;
+    for (var i = 0; i < SC_BYTES; i = i + 8) {
+        if (load64(_sc_block + i) != SC_FILL) { ok = 0; }
+    }
+    return ok;
+}
+
+fn sc_str_is(s, want) {
+    if (s == 0) { return 0; }
+    if (s == SC_FILL) { return 0; }
+    if (str_len(s) != strlen(want)) { return 0; }
+    return memeq(str_data(s), want, strlen(want));
+}
+
+fn sc_check(check_type, target, timeout) {
+    return execute_health_check(str_from("sc"), health_check_new(check_type, target, 0, 1000, timeout, 3), 0);
+}
+
+# A listening socket on 127.0.0.1, its port stored in `port`. Returns the fd, or -1.
+fn sc_listen(port, backlog) {
+    var lfd = sys_socket(2, 1, 0);
+    var sa[16];
+    memset(&sa, 0, 16);
+    store16(&sa, 2);
+    store8(&sa + 4, 127);
+    store8(&sa + 7, 1);
+    if (sys_bind(lfd, &sa, 16) != 0) { return -1; }
+    sys_listen(lfd, backlog);
+    var sl[8];
+    store64(&sl, 16);
+    sys_getsockname(lfd, &sa, &sl);
+    store64(port, (load8(&sa + 2) << 8) | load8(&sa + 3));
+    return lfd;
+}
+
+fn sc_url(port) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "http://127.0.0.1:");
+    str_builder_add_int(sb, port);
+    str_builder_add_cstr(sb, "/ready");
+    return str_builder_build(sb);
+}
+
+# =========================================================================
+# No memory for what is kept: the process ends with a message, never a crash
+# =========================================================================
+
+# First use of everything argonaut takes from fl_alloc, with only `n` blocks to be had.
+fn sc_oom_child(n, names, url) {
+    fl_fail_after(n);
+    proc_table_init();
+    for (var i = 0; i < 20; i = i + 1) { proc_table_insert(vec_get(names, i), sys_getpid()); }
+    _reactor_reserve(20);
+    if (check_command(str_from("/usr/bin/test 1 -eq 1"), 5000) != 1) { syscall(SYS_EXIT, 3); }
+    sc_check(HC_HTTP_GET, url, 50);
+    syscall(SYS_EXIT, 0);
+    return 0;
+}
+
+# One helper with nothing left to be had: the call that needs a block has to end the process.
+fn sc_oom_one(which, names) {
+    var v = _kept_vec();
+    var m = map_new_a(fl_allocator());
+    fl_fail_after(0);
+    if (which == 0) {
+        for (var i = 0; i < 20; i = i + 1) { _kept_map_set(m, str_data(vec_get(names, i)), 1); }
+    }
+    if (which == 1) {
+        for (var i = 0; i < 20; i = i + 1) { _kept_push(v, 1); }
+    }
+    if (which == 2) { _kept_records(v, 1, 32); }
+    if (which == 3) { _vec_room(v, 20); }
+    syscall(SYS_EXIT, 0);
+    return 0;
+}
+
+# Run one child with its stderr on a pipe. Returns 1 if it ended with the message and
+# exit 1, 0 if it ended well, -1 for anything else.
+fn sc_oom_run(which, n, names, url) {
+    var want = "argonaut: out of memory for the supervisor's own tables\n";
+    var p[8];
+    sys_pipe(&p);
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_dup2(load32(&p + 4), 2);
+        if (which >= 0) { sc_oom_one(which, names); }
+        sc_oom_child(n, names, url);
+    }
+    sys_close(load32(&p + 4));
+    var st[8];
+    store64(&st, -1);
+    sys_waitpid(pid, &st, 0);
+    var msg[128];
+    var got = sys_read(load32(&p), &msg, 128);
+    sys_close(load32(&p));
+    if (load32(&st) == 0) { return 0; }
+    if (load32(&st) == 256 && got == strlen(want)) {
+        if (memeq(&msg, want, got) == 1) { return 1; }
+    }
+    return -1;
+}
+
+fn test_out_of_memory() {
+    test_group("out-of-memory");
+    var names = vec_new();
+    for (var i = 0; i < 20; i = i + 1) {
+        vec_push(names, str_cat(str_from("oom-"), str_from_int(i)));
+    }
+    # A server that takes the connection and never answers: enough for a request to be built.
+    var port = alloc(8);
+    var lfd = sc_listen(port, 128);
+    var url = sc_url(load64(port));
+    var refused = 0;
+    var other = 0;
+    var done = 0;
+    for (var n = 0; n < 400 && done == 0; n = n + 1) {
+        var r = sc_oom_run(-1, n, names, url);
+        if (r == 1) { refused = refused + 1; }
+        if (r == 0) { done = 1; }
+        if (r < 0) { other = other + 1; }
+    }
+    sys_close(lfd);
+    assert_eq(other, 0, "oom: every refused block ends the process with the message and exit 1");
+    assert(refused > 60, "oom: the tables, the pools and the request builder were all refused in turn");
+    assert_eq(done, 1, "oom: and with enough blocks it runs");
+    assert_eq(sc_oom_run(0, 0, names, url), 1, "oom: a kept map that cannot grow");
+    assert_eq(sc_oom_run(1, 0, names, url), 1, "oom: a kept vec that cannot grow");
+    assert_eq(sc_oom_run(2, 0, names, url), 1, "oom: a record that cannot be had");
+    assert_eq(sc_oom_run(3, 0, names, url), 1, "oom: room that cannot be reserved");
+    return 0;
+}
+
+# =========================================================================
+# The strings of a health result
+# =========================================================================
+
+fn test_result_strings() {
+    test_group("scope-result-strings");
+    sc_open();
+    var a = sc_check(HC_HTTP_GET, 0, 200);
+    assert_eq(sc_str_is(load64(a + 32), "health check: no target configured"), 1, "strings: inside the scope");
+    sc_close();
+    var b = sc_check(HC_HTTP_GET, 0, 200);
+    assert_eq(sc_str_is(load64(b + 8), "http"), 1, "strings: the type label after it");
+    assert_eq(sc_str_is(load64(b + 32), "health check: no target configured"), 1, "strings: the message after it");
+    assert_eq(sc_untouched(), 1, "strings: nothing was written to the arena");
+    return 0;
+}
+
+# =========================================================================
+# An HTTP check: request, host, path, "HTTP <code>"
+# =========================================================================
+
+# Answers 204 to exactly the request argonaut must send, 500 to any other.
+fn sc_serve(lfd, count) {
+    var want = "GET /ready HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    var req[1024];
+    for (var i = 0; i < count; i = i + 1) {
+        var cfd = sys_accept4(lfd, 0, 0, 0);
+        if (cfd >= 0) {
+            var n = sys_read(cfd, &req, 1023);
+            var line = "HTTP/1.0 500 no\r\n\r\n";
+            if (n == strlen(want)) {
+                if (memeq(&req, want, n) == 1) { line = "HTTP/1.0 204 ok\r\n\r\n"; }
+            }
+            sys_write(cfd, line, strlen(line));
+            sys_close(cfd);
+        }
+    }
+    return 0;
+}
+
+fn test_http() {
+    test_group("scope-http");
+    var port = alloc(8);
+    var lfd = sc_listen(port, 4);
+    assert(lfd >= 0, "http: a local server is bound");
+    var url = sc_url(load64(port));
+    var pid = sys_fork();
+    if (pid == 0) {
+        sc_serve(lfd, 2);
+        syscall(SYS_EXIT, 0);
+    }
+    sys_close(lfd);
+
+    sc_open();
+    var a = sc_check(HC_HTTP_GET, url, 5000);
+    assert_eq(load64(a + 16), 1, "http: inside the scope the check passes");
+    sc_close();
+    var b = sc_check(HC_HTTP_GET, url, 5000);
+    assert_eq(load64(b + 16), 1, "http: after it the same request is sent and passes");
+    assert_eq(sc_str_is(load64(b + 32), "HTTP 204"), 1, "http: and the message is the code");
+    assert_eq(sc_untouched(), 1, "http: nothing was written to the arena");
+    var st[8];
+    sys_kill(pid, SIGKILL);
+    sys_waitpid(pid, &st, 0);
+    return 0;
+}
+
+# =========================================================================
+# A command check and the hosts file
+# =========================================================================
+
+fn test_command() {
+    test_group("scope-command");
+    sc_open();
+    assert_eq(check_command(str_from("/usr/bin/test 7 -eq 7"), 5000), 1, "command: inside the scope");
+    sc_close();
+    assert_eq(check_command(str_from("/usr/bin/test 1 -eq 1"), 5000), 1, "command: a true one after it");
+    assert_eq(check_command(str_from("/usr/bin/test 1 -eq 2"), 5000), 0, "command: a false one after it");
+    assert_eq(sc_untouched(), 1, "command: nothing was written to the arena");
+    return 0;
+}
+
+fn test_hosts() {
+    test_group("scope-hosts");
+    var name = str_from("localhost");
+    sc_open();
+    var a = resolve_host_ipv4(name);
+    sc_close();
+    var b = resolve_host_ipv4(name);
+    assert_eq(b, a, "hosts: the same answer after the scope");
+    assert_eq(sc_untouched(), 1, "hosts: the file was not read into the arena");
+    return 0;
+}
+
+# =========================================================================
+# Audit records
+# =========================================================================
+
+fn test_audit() {
+    test_group("scope-audit");
+    sc_open();
+    var la = argonaut_audit_log_new();
+    audit_log_record(la, "sc-svc", EVT_STARTED);
+    audit_log_record(la, "sc-svc", EVT_RESTARTING);
+    sc_close();
+    var lb = argonaut_audit_log_new();
+    audit_log_record(lb, "sc-svc", EVT_STARTED);
+    audit_log_record(lb, "sc-svc", EVT_RESTARTING);
+    assert_eq(audit_log_len(lb), 2, "audit: two records after the scope");
+    assert_eq(vec_len(audit_log_by_source(lb, "argonaut")), 2, "audit: both carry the source");
+    var q = query_new();
+    query_action(q, str_from("Started"));
+    assert_eq(vec_len(chain_query(lb, q)), 1, "audit: one says Started");
+    q = query_new();
+    query_action(q, str_from("Restarting"));
+    assert_eq(vec_len(chain_query(lb, q)), 1, "audit: one says Restarting");
+    assert_eq(audit_log_verify(lb), 1, "audit: and the chain verifies");
+    assert_eq(sc_untouched(), 1, "audit: nothing was written to the arena");
+    return 0;
+}
+
+# =========================================================================
+# The persistent audit log. patra, under it, keeps locks, spare pages and a file table for
+# the life of the process
+# =========================================================================
+
+# Run `f(path)` in a child, where nothing of patra exists yet, on a path with no file.
+# Returns its exit code; -1 when a signal ended it, -2 when it had to be killed because it
+# never ended: a lock whose memory went to somebody else is waited on for ever.
+fn sc_child(f, path) {
+    sys_unlink(str_data(path));
+    var pid = sys_fork();
+    if (pid == 0) { syscall(SYS_EXIT, fncall1(f, path)); }
+    var st[8];
+    store64(&st, 0);
+    var deadline = monotonic_ms() + 60000;
+    var got = 0;
+    while (got == 0 && monotonic_ms() < deadline) {
+        got = sys_waitpid(pid, &st, WNOHANG);
+        if (got == 0) { sleep_ms(2); }
+    }
+    if (got != pid) {
+        sys_kill(pid, SIGKILL);
+        sys_waitpid(pid, &st, 0);
+        return -2;
+    }
+    if ((load32(&st) & 127) != 0) { return -1; }
+    return (load32(&st) >> 8) & 255;
+}
+
+# A name in the open scope's memory, as a caller builds one it needs only for the call.
+fn sc_name(cstr) { return str_data(str_clone(str_from(cstr))); }
+
+# Close `pal`, open the log again, and require `n` entries, all of service "sc-svc".
+fn sc_reopens(pal, path, n) {
+    audit_log_close_persistent(pal);
+    pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 21; }
+    var entries = chain_entries(pal_chain(pal));
+    if (vec_len(entries) != n) { return 22; }
+    for (var i = 0; i < n; i = i + 1) {
+        if (sc_str_is(audit_entry_service(vec_get(entries, i)), "sc-svc") != 1) { return 23; }
+    }
+    audit_log_close_persistent(pal);
+    return 0;
+}
+
+fn sc_pal_init_only(path) {
+    sc_open();
+    audit_ext_init();
+    sc_close();
+    var pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 1; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STARTED) == 0) { return 2; }
+    if (sc_untouched() != 1) { return 3; }
+    return sc_reopens(pal, path, 1);
+}
+
+# Opened on memory that is not zero, as any reused arena's is: every field has to be set.
+fn sc_pal_throwaway(path) {
+    sc_open();
+    sc_close();
+    sc_open();
+    var pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 1; }
+    if (load64(_sc_block + SC_BYTES - 8) != SC_FILL) { return 2; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STARTED) == 0) { return 3; }
+    if (audit_log_verify_persistent(pal) != 1) { return 4; }
+    audit_log_close_persistent(pal);
+    sc_close();
+    pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 5; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STOPPING) == 0) { return 6; }
+    if (sc_untouched() != 1) { return 7; }
+    return sc_reopens(pal, path, 2);
+}
+
+fn sc_pal_config(path) {
+    var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
+    config_set_audit_persist(cfg, 1);
+    config_set_audit_path(cfg, path);
+    return cfg;
+}
+
+fn sc_pal_init(path) {
+    sc_open();
+    var pal = init_audit_log_persistent(argonaut_init_new(sc_pal_config(path)));
+    if (pal == 0) { return 1; }
+    audit_log_close_persistent(pal);
+    sc_close();
+    var init = argonaut_init_new(sc_pal_config(path));
+    if (init_audit_log_persistent(init) == 0) { return 2; }
+    if (init_audit_record(init, "sc-svc", EVT_STARTED) == 0) { return 3; }
+    if (sc_untouched() != 1) { return 4; }
+    return sc_reopens(init_audit_log_persistent(init), path, 1);
+}
+
+# More records than a new vec has room for, so the entries' own table grows in the scope.
+fn sc_pal_used_inside(path) {
+    var pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 1; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STARTING) == 0) { return 2; }
+    sc_open();
+    for (var i = 0; i < 20; i = i + 1) {
+        if (audit_log_record_persistent(pal, sc_name("sc-svc"), EVT_STARTED) == 0) { return 3; }
+    }
+    if (audit_log_record_persistent_with_agent(pal, sc_name("sc-svc"), EVT_STOPPING, sc_name("sc")) == 0) {
+        return 4;
+    }
+    sc_close();
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STOPPED_OK) == 0) { return 5; }
+    if (audit_log_verify_persistent(pal) != 1) { return 6; }
+    if (sc_untouched() != 1) { return 7; }
+    return sc_reopens(pal, path, 23);
+}
+
+# alloc_reset() between two logs: the whole heap goes, patra's state does not.
+fn sc_pal_heap_reset(path) {
+    var text[64];
+    memcpy(&text, str_data(path), str_len(path) + 1);
+    var pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 1; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STARTED) == 0) { return 2; }
+    audit_log_close_persistent(pal);
+    alloc_reset();
+    memset(alloc(1048576), 0x5A, 1048576);
+    path = str_from(&text);
+    pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 3; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STOPPING) == 0) { return 4; }
+    return sc_reopens(pal, path, 2);
+}
+
+# patra refused memory at its init: the next open asks it again.
+fn sc_pal_refused_once(path) {
+    ed25519_init();
+    fl_fail_after(0);
+    audit_ext_init();
+    fl_fail_after(-1);
+    var pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 1; }
+    if (audit_log_record_persistent(pal, "sc-svc", EVT_STARTED) == 0) { return 2; }
+    return sc_reopens(pal, path, 1);
+}
+
+fn test_persistent() {
+    test_group("scope-persistent");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/tmp/argonaut-scope-");
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, ".patra");
+    var path = str_builder_build(sb);
+    assert_eq(sc_child(&sc_pal_init_only, path), 0, "persistent: the subsystem init inside the scope, a log after it");
+    assert_eq(sc_child(&sc_pal_throwaway, path), 0, "persistent: a throwaway log inside the scope, then the real one");
+    assert_eq(sc_child(&sc_pal_init, path), 0, "persistent: the same for two inits with audit_persist");
+    assert_eq(sc_child(&sc_pal_used_inside, path), 0, "persistent: a log opened before the scope and used inside it");
+    assert_eq(sc_child(&sc_pal_heap_reset, path), 0, "persistent: alloc_reset() between two logs");
+    assert_eq(sc_child(&sc_pal_refused_once, path), 0, "persistent: an init refused memory is tried again");
+    sys_unlink(str_data(path));
+    return 0;
+}
+
+# =========================================================================
+# The notify socket's receive buffer
+# =========================================================================
+
+fn test_notify() {
+    test_group("scope-notify");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/tmp/argonaut-scope-");
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, ".sock");
+    var path = str_builder_build(sb);
+    var fd = notify_bind(path);
+    assert(fd >= 0, "notify: bound");
+    var pids = vec_new();
+    vec_push(pids, sys_getpid());
+
+    sc_open();
+    send_notify(path, str_from("READY=1"));
+    assert(notify_try_recv_authenticated(fd, pids) != 0, "notify: received inside the scope");
+    sc_close();
+    send_notify(path, str_from("WATCHDOG=1"));
+    var nm = notify_try_recv_authenticated(fd, pids);
+    assert(nm != 0, "notify: received after it");
+    assert_eq(load64(nm + 24), 1, "notify: and it is the watchdog ping");
+    assert_eq(sc_untouched(), 1, "notify: the datagram was not read into the arena");
+    sys_close(fd);
+    sys_unlink(str_data(path));
+    return 0;
+}
+
+# =========================================================================
+# The process table
+# =========================================================================
+
+fn test_proc_table() {
+    test_group("scope-proc-table");
+    proc_table_init();
+    # Past a new map's room for 11, so the table grows inside the scope.
+    var names = vec_new();
+    for (var i = 0; i < 20; i = i + 1) {
+        vec_push(names, str_cat(str_from("sc-"), str_from_int(i)));
+    }
+    var me = sys_getpid();
+    sc_open();
+    for (var i = 0; i < 20; i = i + 1) { proc_table_insert(vec_get(names, i), me); }
+    sc_close();
+    assert_eq(proc_table_count(), 20, "table: twenty services after the scope");
+    var pids = 0;
+    var fds = 0;
+    var up = 0;
+    for (var i = 0; i < 20; i = i + 1) {
+        var nm = vec_get(names, i);
+        if (proc_table_pid(nm) == me) { pids = pids + 1; }
+        if (proc_table_pidfd(nm) >= 0) { fds = fds + 1; }
+        var ms = proc_table_uptime_ms(nm);
+        if (ms >= 0 && ms < 60000) { up = up + 1; }
+    }
+    assert_eq(pids, 20, "table: each with its pid");
+    if (argonaut_pidfd_enabled() == 1 && _pidfd_absent == 0) {
+        assert_eq(fds, 20, "table: each with its pidfd");
+    }
+    assert_eq(up, 20, "table: each with its start time");
+    for (var i = 0; i < 20; i = i + 1) { proc_table_remove(vec_get(names, i)); }
+    assert_eq(proc_table_count(), 0, "table: all removed");
+    assert_eq(sc_untouched(), 1, "table: nothing was written to the arena");
+
+    # Its memory is not the bump heap's, so a table that is started again must not
+    # leave the last one behind. The count is of blocks taken in poison mode (main).
+    var live = fl_live_count();
+    assert(live > 0, "table: its blocks are counted");
+    for (var i = 0; i < 50; i = i + 1) {
+        proc_table_insert(vec_get(names, i % 20), me);
+        proc_table_init();
+    }
+    assert_eq(proc_table_count(), 0, "table: started again, it is empty");
+    assert_eq(proc_table_pidfd(vec_get(names, 0)), -1, "table: and holds no pidfd");
+    assert_eq(map_count(g_proc_times), 0, "table: and no start time");
+    assert_eq(fl_live_count(), live, "table: fifty new tables keep no more memory than one");
+    return 0;
+}
+
+# =========================================================================
+# A throwaway init, then the real one
+# =========================================================================
+
+fn sc_init() {
+    var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
+    sc_services(cfg);
+    return argonaut_init_new(cfg);
+}
+
+fn sc_services(cfg) {
+    var fail = svc_def_new(str_from("sc-exit"), str_from("exits 1"), str_from("/bin/false"));
+    svc_def_set_restart_policy(fail, RESTART_ALWAYS);
+    vec_push(config_services(cfg), fail);
+    var live = svc_def_new(str_from("sc-live"), str_from("stays up"), str_from("/bin/sleep"));
+    vec_push(svc_def_args(live), str_from("600"));
+    svc_def_set_health_check(live, health_check_new(HC_PROCESS_ALIVE, 0, 0, 60000, 200, 3));
+    vec_push(config_services(cfg), live);
+    var wd = svc_def_new(str_from("sc-wd"), str_from("never pings"), str_from("/bin/sleep"));
+    vec_push(svc_def_args(wd), str_from("600"));
+    svc_def_set_watchdog_ms(wd, 1);
+    vec_push(config_services(cfg), wd);
+    # Past a new vec's room for 16, so the pools init reserves have to grow.
+    for (var i = 0; i < 16; i = i + 1) {
+        var pad = str_cat(str_from("sc-pad-"), str_from_int(i));
+        vec_push(config_services(cfg), svc_def_new(pad, str_from("pad"), str_from("/bin/true")));
+    }
+    return 0;
+}
+
+# One pass over everything the reactor reuses. Returns how many of its four answers are right.
+fn sc_reactor(init) {
+    var right = 0;
+    init_start_service(init, "sc-exit");
+    var deadline = monotonic_ms() + 5000;
+    var got = 0;
+    while (got == 0 && monotonic_ms() < deadline) {
+        var r = init_reap_services(init);
+        if (vec_len(r) == 1) {
+            got = 1;
+            var e = vec_get(r, 0);
+            if (sc_str_is(load64(e), "sc-exit") == 1 && load64(e + 8) == 1) { right = right + 1; }
+            if (load64(load64(e + 16)) == CRASH_RESTART) { right = right + 1; }
+        } else { sleep_ms(2); }
+    }
+    init_start_service(init, "sc-live");
+    managed_svc_set_last_hc(init_get_service(init, "sc-live"), 0);
+    var h = init_poll_health(init, health_tracker_new());
+    if (vec_len(h) == 1) {
+        if (sc_str_is(load64(vec_get(h, 0)), "sc-live") == 1 && load64(vec_get(h, 0) + 16) == 1) {
+            right = right + 1;
+        }
+    }
+    init_start_service(init, "sc-wd");
+    sleep_ms(5);
+    var k = init_enforce_watchdog(init);
+    if (vec_len(k) == 1) {
+        if (sc_str_is(vec_get(k, 0), "sc-wd") == 1) { right = right + 1; }
+    }
+    init_reap_services(init);
+    init_stop_service(init, "sc-live", 5000);
+    return right;
+}
+
+fn test_reactor() {
+    test_group("scope-reactor");
+    sc_open();
+    var first = sc_reactor(sc_init());
+    sc_close();
+    assert_eq(first, 4, "reactor: a throwaway init inside the scope");
+    assert_eq(sc_reactor(sc_init()), 4, "reactor: the real one after it");
+    assert_eq(sc_untouched(), 1, "reactor: nothing was written to the arena");
+    return 0;
+}
+
+# =========================================================================
+# What the caller already had when it opened the scope
+# =========================================================================
+
+# A log in memory that keeps its entries.
+fn test_kept_log() {
+    test_group("scope-kept-log");
+    var log = argonaut_audit_log_new();
+    audit_log_record(log, "sc-svc", EVT_STARTING);
+    sc_open();
+    for (var i = 0; i < 20; i = i + 1) { audit_log_record(log, sc_name("sc-svc"), EVT_STARTED); }
+    audit_log_record_with_agent(log, sc_name("sc-svc"), EVT_STOPPING, sc_name("sc"));
+    sc_close();
+    audit_log_record(log, "sc-svc", EVT_STOPPED_OK);
+    assert_eq(audit_log_len(log), 23, "log: every record is there");
+    assert_eq(audit_log_verify(log), 1, "log: and it verifies");
+    var named = 0;
+    for (var i = 0; i < 23; i = i + 1) {
+        named = named + sc_str_is(audit_entry_service(vec_get(audit_log_entries(log), i)), "sc-svc");
+    }
+    assert_eq(named, 23, "log: each with its service");
+    assert_eq(sc_str_is(audit_entry_agent_id(vec_get(audit_log_entries(log), 21)), "sc"), 1, "log: and the agent");
+
+    # The same with the name already a Str, which the log borrows.
+    var name = str_from("sc-svc");
+    log = argonaut_audit_log_new();
+    sc_open();
+    for (var i = 0; i < 20; i = i + 1) { audit_log_record_str(log, name, EVT_STARTED); }
+    sc_close();
+    audit_log_record_str(log, name, EVT_STOPPING);
+    assert_eq(audit_log_len(log), 21, "log: every record of a borrowed name");
+    assert_eq(audit_log_verify(log), 1, "log: and it verifies too");
+    assert_eq(sc_untouched(), 1, "log: nothing was written to the arena");
+
+    # A streaming log keeps no entry, but it keeps the head hash the next record links to.
+    log = argonaut_audit_log_new_streaming();
+    var head[64];
+    sc_open();
+    var e = audit_log_record_with_agent(log, "sc-svc", EVT_STARTED, "sc");
+    memcpy(&head, str_data(audit_entry_hash(e)), 64);
+    sc_close();
+    e = audit_log_record_with_agent(log, "sc-svc", EVT_STOPPING, "sc");
+    var prev = audit_entry_prev_hash(e);
+    assert_eq(str_len(prev), 64, "log: a streaming one still has a head");
+    if (str_len(prev) == 64) {
+        assert_eq(memeq(str_data(prev), &head, 64), 1, "log: and it is the hash of the record made in the scope");
+    }
+    return 0;
+}
+
+# A tracker counts a tick's failures. Past a new map's room for 11, so it grows in the scope.
+fn test_kept_tracker() {
+    test_group("scope-kept-tracker");
+    var names = vec_new();
+    for (var i = 0; i < 20; i = i + 1) {
+        vec_push(names, str_data(str_cat(str_from("trk-"), str_from_int(i))));
+    }
+    var tracker = health_tracker_new();
+    sc_open();
+    for (var i = 0; i < 20; i = i + 1) { health_tracker_record(tracker, vec_get(names, i), 0, 2); }
+    sc_close();
+    var restart = 0;
+    for (var i = 0; i < 20; i = i + 1) {
+        restart = restart + health_tracker_record(tracker, vec_get(names, i), 0, 2);
+    }
+    assert_eq(restart, 20, "tracker: each service's second failure reaches the threshold of 2");
+    assert_eq(sc_untouched(), 1, "tracker: nothing was written to the arena");
+    return 0;
+}
+
+# A history of results the caller holds. Past a new vec's room for 16, so it grows in the
+# scope, and it is emptied there once more.
+fn test_kept_history() {
+    test_group("scope-kept-history");
+    var good = sc_check(HC_PROCESS_ALIVE, 0, 200);
+    store64(good + 16, 1);
+    var bad = sc_check(HC_PROCESS_ALIVE, 0, 200);
+    store64(bad + 16, 0);
+    var hh = health_history_new(40);
+    health_history_record(hh, good, 3);
+    sc_open();
+    for (var i = 0; i < 20; i = i + 1) { health_history_record(hh, bad, 3); }
+    sc_close();
+    health_history_record(hh, good, 3);
+    assert_eq(health_history_len(hh), 22, "history: every result is there");
+    var right = 0;
+    for (var i = 0; i < 22; i = i + 1) {
+        var want = bad;
+        if (i == 0 || i == 21) { want = good; }
+        if (vec_get(load64(hh), i) == want) { right = right + 1; }
+    }
+    assert_eq(right, 22, "history: each in its place");
+    assert_eq(sc_untouched(), 1, "history: nothing was written to the arena");
+
+    sc_open();
+    health_history_reset(hh);
+    sc_close();
+    assert_eq(health_history_len(hh), 0, "history: emptied inside the scope, it is empty after it");
+    health_history_record(hh, bad, 3);
+    assert_eq(health_history_len(hh), 1, "history: and it takes a result again");
+    assert_eq(vec_get(load64(hh), 0), bad, "history: the one it was given");
+    assert_eq(sc_untouched(), 1, "history: and still nothing was written to the arena");
+    return 0;
+}
+
+# An init whose reactor runs inside the scope, as a supervisor's tick would. One of its
+# services fails, one runs and is stopped, and one is killed by its watchdog.
+fn sc_tick_init(path, retain) {
+    var cfg = sc_pal_config(path);
+    config_set_audit_persist(cfg, 1 - retain);
+    config_set_audit_retain(cfg, retain);
+    sc_services(cfg);
+    var init = argonaut_init_new(cfg);
+    if (sc_reactor(init) != 4) { return 1; }
+    sc_open();
+    var inside = sc_reactor(init);
+    sc_close();
+    if (inside != 4) { return 2; }
+    if (sc_reactor(init) != 4) { return 3; }
+    if (audit_log_verify(init_audit_log(init)) != 1) { return 4; }
+    if (sc_untouched() != 1) { return 5; }
+    if (retain == 1) { return 0; }
+    var pal = init_audit_log_persistent(init);
+    audit_log_close_persistent(pal);
+    pal = audit_log_open_persistent(path);
+    if (pal == 0) { return 6; }
+    if (audit_log_len(pal_chain(pal)) != audit_log_len(init_audit_log(init))) { return 7; }
+    return 0;
+}
+
+fn sc_tick_retained(path) { return sc_tick_init(path, 1); }
+
+fn sc_tick_persistent(path) { return sc_tick_init(path, 0); }
+
+fn test_kept_init() {
+    test_group("scope-kept-init");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/tmp/argonaut-scope-init-");
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, ".patra");
+    var path = str_builder_build(sb);
+    assert_eq(sc_child(&sc_tick_retained, path), 0, "init: a tick inside the scope, with audit_retain");
+    assert_eq(sc_child(&sc_tick_persistent, path), 0, "init: and with audit_persist");
+    sys_unlink(str_data(path));
+    return 0;
+}
+
+# argonaut opens a scope of its own around what it keeps. The sixteen a caller may nest leave
+# it none, and it must not close one of the caller's in that case.
+fn test_scope_balance() {
+    test_group("scope-balance");
+    var tracker = health_tracker_new();
+    var log = argonaut_audit_log_new();
+    var hh = health_history_new(8);
+    var result = sc_check(HC_PROCESS_ALIVE, 0, 200);
+    if (_sc_al == 0) { _sc_al = arena_allocator(SC_BYTES); }
+    reset_via(_sc_al);
+    var pushed = 0;
+    while (alloc_push(_sc_al) == 0) { pushed = pushed + 1; }
+    audit_log_record(log, "sc-svc", EVT_STARTED);
+    health_tracker_record(tracker, "sc-svc", 0, 3);
+    health_history_record(hh, result, 3);
+    var popped = 0;
+    while (alloc_pop() == 0) { popped = popped + 1; }
+    assert_eq(pushed, 16, "balance: sixteen scopes nest");
+    assert_eq(popped, 16, "balance: and the caller closes all sixteen itself");
+    alloc_push(_sc_al);
+    audit_log_record(log, "sc-svc", EVT_STARTED);
+    health_tracker_record(tracker, "sc-svc", 0, 3);
+    health_history_record(hh, result, 3);
+    assert_eq(alloc_pop(), 0, "balance: a scope of the caller's is still open after a record");
+    assert_eq(alloc_pop(), -1, "balance: and it was the only one");
+    return 0;
+}
+
+# =========================================================================
+# alloc_reset(): the whole heap goes, argonaut's own state does not
+# =========================================================================
+
+fn test_reset() {
+    test_group("heap-reset");
+    sc_check(HC_HTTP_GET, 0, 200);
+    assert_eq(check_command(str_from("/usr/bin/test 2 -eq 2"), 5000), 1, "reset: a command check before it");
+    assert_eq(sc_reactor(sc_init()), 4, "reset: an init and its reactor before it");
+    alloc_reset();
+    var junk = alloc(1048576);
+    memset(junk, 0x5A, 1048576);
+    var r = sc_check(HC_HTTP_GET, 0, 200);
+    assert_eq(sc_str_is(load64(r + 8), "http"), 1, "reset: a result's type label");
+    assert_eq(sc_str_is(load64(r + 32), "health check: no target configured"), 1, "reset: its message");
+    assert_eq(check_command(str_from("/usr/bin/test 3 -eq 3"), 5000), 1, "reset: a command check");
+    assert_eq(sc_reactor(sc_init()), 4, "reset: a new init and its reactor");
+    var hit = 0;
+    for (var i = 0; i < 1048576; i = i + 8) {
+        if (load64(junk + i) != SC_FILL) { hit = 1; }
+    }
+    assert_eq(hit, 0, "reset: nothing was written to what the heap gave out since");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    fl_poison_enable();
+    test_out_of_memory();         # first: nothing is kept yet
+    test_result_strings();
+    test_http();
+    test_command();
+    test_hosts();
+    test_audit();
+    test_persistent();
+    test_notify();
+    test_proc_table();
+    test_reactor();
+    test_kept_log();
+    test_kept_tracker();
+    test_kept_history();
+    test_kept_init();
+    test_scope_balance();
+    test_reset();
+    return assert_summary();
+}
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

@@ -427,14 +427,14 @@ fn _tmpf_apply_dir(pfd, name, entry) {
 fn _tmpf_apply_link(pfd, name, target, tmp) {
     var st[STAT_BUFSZ];
     var r = sys_fstatat(pfd, name, &st, AT_SYMLINK_NOFOLLOW);
-    if (r == -ENOENT) { return ag_sys_symlinkat(target, pfd, name); }
+    if (r == -ENOENT) { return sys_symlinkat(target, pfd, name); }
     if (r < 0) { return r; }
     if ((load32(&st + STAT_MODE) & 0xF000) != 0xA000) { return -EEXIST; }   # S_IFLNK
 
     # ".argonaut-tmpfiles-<pid>" in the same directory, renamed over the link.
     memcpy(tmp, ".argonaut-tmpfiles-", 19);
     fmt_int_buf(sys_getpid(), tmp + 19);
-    r = ag_sys_symlinkat(target, pfd, tmp);
+    r = sys_symlinkat(target, pfd, tmp);
     if (r == -EEXIST) {
         # Left by an interrupted run; removed only if it is a symlink.
         r = sys_fstatat(pfd, tmp, &st, AT_SYMLINK_NOFOLLOW);
@@ -445,7 +445,7 @@ fn _tmpf_apply_link(pfd, name, target, tmp) {
                 r = sys_unlinkat(pfd, tmp, 0);
             }
         }
-        if (r == 0) { r = ag_sys_symlinkat(target, pfd, tmp); }
+        if (r == 0) { r = sys_symlinkat(target, pfd, tmp); }
     }
     if (r < 0) { return r; }
     r = sys_renameat(pfd, tmp, pfd, name);

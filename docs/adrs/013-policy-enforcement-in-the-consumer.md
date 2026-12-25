@@ -4,6 +4,7 @@
 enforcement parts of ADR-010 and ADR-011. Narrowed by ADR-014 (1.17.0): argonaut now applies
 resource limits and env files itself; security policy stays the consumer's. Narrowed by
 ADR-015 (1.18.0): the hook also runs for a service's command health and ready checks.
+Amended 1.20.0: with no hook, argonaut applies a definition's uid, gid and groups itself.
 **Date**: 2026-10-14
 
 ## Context
@@ -53,8 +54,9 @@ seccomp, in that order, opt-in per service.
   the signal reset, so a seccomp filter need not allow `rt_sigprocmask`, and it is last
   before `execve`, so whatever it installs holds for the exec'd image.
 - **Negative**: **with no hook registered, a service runs with PID 1's full root
-  privileges.** argonaut's own binary starts no services, so this bites only a consumer
-  that skips the hook. Never describe argonaut itself as sandboxing services.
+  privileges** (since 1.20.0, one that names no uid: see the amendment). argonaut's own
+  binary starts no services, so this bites only a consumer that skips the hook. Never
+  describe argonaut itself as sandboxing services.
 - **Negative**: other argonaut exec paths do not run the hook. Edge boot's commands
   (`run_safe_cmd_timeout`) run on behalf of no service. Until 1.18.0 a service's command
   health check did not run it either; ADR-015 closed that.
@@ -72,3 +74,17 @@ seccomp, in that order, opt-in per service.
   done by the process itself.
 - **Generate a `setpriv` wrapper command** (`capability_setpriv_cmd`). It adds a
   dependency on an external binary at the security boundary, and nothing runs it.
+
+## Amendment — 1.20.0 (2026-11-02): identity
+
+A `ServiceDefinition` names a uid, a gid and supplementary groups, and the default services use
+them. These are not opaque: a uid means the same thing to every consumer, so argonaut owns the
+meaning.
+- **A registered hook owns them** and applies them in its own order. A seccomp filter installed
+  first would refuse the calls, and capabilities kept across a uid change need steps only the hook
+  knows.
+- **With no hook, the spawn child applies them itself** (`_apply_identity` in
+  `src/process_mgmt.cyr`): groups, then gid, then uid, and exit 126 if one fails. Ignoring them
+  would run a service declared non-root as root.
+- **Nothing else changed.** Seccomp, Landlock and capabilities still need the hook, and a
+  definition that names no id keeps PID 1's.

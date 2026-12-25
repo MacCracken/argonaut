@@ -16,8 +16,10 @@ the CHANGELOG.
   policy but does not apply it. `fork_exec_service` passes each service definition to a
   consumer-registered pre-exec hook, in the child just before `execve`. A hook that fails
   aborts the service with exit 126 (fail closed). kybernet's hook applies the policy.
-  **With no hook, a service runs with PID 1's full root privileges**
-  ([ADR-013](../adrs/013-policy-enforcement-in-the-consumer.md)).
+  **With no hook, none of that policy applies**
+  ([ADR-013](../adrs/013-policy-enforcement-in-the-consumer.md)). The spawn child then sets
+  the uid, gid and groups the definition names, and exits 126 if it cannot (1.20.0). A
+  service that names none runs with PID 1's full root privileges.
 - **argonaut makes syscalls itself:** process, socket, signalfd, mount and `*at` calls.
   Each goes through a stdlib `sys_*` wrapper or an arch-dispatched `ag_sys_*` in
   `src/syscall_compat.cyr`, never a literal number.
@@ -85,7 +87,7 @@ the CHANGELOG.
 
 | Measure | Detail |
 |---------|--------|
-| Hash-linked chain | Every lifecycle event goes into a [libro](https://github.com/MacCracken/libro) SHA-256 chain. It streams by default (hashed, not retained). Retention, persistence (patra), signed snapshots and merkle proofs are opt-in |
+| Hash-linked chain | Every lifecycle event goes into a [libro](https://github.com/MacCracken/libro) SHA-256 chain. It streams by default (hashed, not retained). Retention, persistence (patra), signed snapshots and merkle proofs are opt-in. A persistent record the disk refused is taken off the chain before the next one is linked, so the log still opens and verifies at the next boot. While the store cannot be read either, the next records are refused (the call returns 0) and not linked to an entry that may not be there |
 | Event types | `ServiceEventType` in `src/audit.cyr`: enable / disable, start / started, stop OK / fail, restart, crash, timeout kill, health pass / fail (on change plus an hourly heartbeat), restart limit, and others |
 | Tracing | sakshi structured tracing |
 
@@ -109,7 +111,7 @@ the CHANGELOG.
 | CWE-190 | Integer Overflow | Saturating backoff; Argon2 `m` bounded during digit accumulation |
 | CWE-400 | Uncontrolled Resource Consumption | Restart window and limits, backoff floor, health deadlines, watchdog kills, notify drain cap, streaming audit chain |
 | CWE-362 | TOCTOU | `*at` / `O_NOFOLLOW` tmpfiles. pidfd process identity closes the pid-recycling window (1.18.0); a forking service's pid file is still read before its pidfd is opened |
-| CWE-269 / CWE-250 | Privilege management | **Consumer**: the fail-closed pre-exec hook (ADR-013). argonaut drops nothing itself |
+| CWE-269 / CWE-250 | Privilege management | **Consumer**: the fail-closed pre-exec hook (ADR-013), which owns the definition's uid, gid and groups as well. With no hook registered, argonaut's spawn child applies those three itself and exits 126 if one fails (1.20.0) |
 | CWE-284 | Access control | Emergency-shell authentication (Argon2id, required by default); notify sender authentication |
 | CWE-835 | Infinite Loop / hang | Deadline-bounded health checks, starts and stops; SIGKILL escalation |
 | CWE-696 | Incorrect Behavior Order | Kahn's algorithm with cycle detection; ordered shutdown |
@@ -119,7 +121,7 @@ the CHANGELOG.
 
 | Gap | Severity | Status |
 |-----|----------|--------|
-| No confinement without a hook | High (by design) | A consumer that does not register the pre-exec hook runs services as root. kybernet registers it |
+| No confinement without a hook | High (by design) | Without a registered pre-exec hook no seccomp, Landlock or capability policy applies, and a service whose definition names no uid runs as root. kybernet registers it |
 | PID reuse on a kernel without pidfd | Low | Before Linux 5.3 argonaut falls back to probe-then-signal (ADR-016), exact only while argonaut is its children's only reaper |
 | Log rotation | Low | Modelled only; not applied (`LogConfig`) |
 | Legacy emergency credential | Low | Unsalted SHA-256 is still accepted beside Argon2id; retirement is gated on kybernet |

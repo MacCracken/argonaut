@@ -118,7 +118,7 @@ Health checks record and audit results; they do not change state themselves.
 | Library | Purpose |
 |---------|---------|
 | libro | Hash-linked audit chain, persistence, signing, merkle proofs (`dist/libro.cyr`, git tag) |
-| sigil | Thin sub-bundles: SHA-256 (+ SHA-NI), hex, ed25519 / ML-DSA, Argon2id (`[deps.sigil]`, libro's tag) |
+| sigil | Thin sub-bundles: SHA-256 (+ SHA-NI), hex, ed25519 / ML-DSA, Argon2id (`[deps.sigil]`, at a tag of its own that wins over the one libro asks for) |
 | patra | Storage behind optional audit persistence (stdlib fold) |
 | sakshi | Structured tracing (stdlib fold) |
 

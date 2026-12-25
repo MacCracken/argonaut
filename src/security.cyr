@@ -369,8 +369,8 @@ fn emergency_cred_parse(h, out) {
 # arena is mmapped here and unmapped before the verdict is returned. The
 # salt, the stored tag and the derived tag ride on the tail of the same
 # mapping, so a verification adds nothing to the bump arena at all.
-# Not fl_alloc either: sigil-argon2.cyr's header marks its fl_alloc path
-# UNSAFE FOR PID 1, and an explicit mapping keeps the release checkable.
+# Not fl_alloc either: an explicit mapping keeps the release checkable
+# (`_ecred_live`).
 #
 # Normal overcommit accounting, not MAP_NORESERVE: these pages will all be
 # touched, so a request the kernel cannot back should fail HERE (and deny)
@@ -432,8 +432,8 @@ fn _ecred_verify_argon2id(h, pw, pw_len) {
     var ok = 0;
     if (hex_decode_into(d + soff, slen * 2, salt) == 1) {
         if (hex_decode_into(d + goff, glen * 2, want) == 1) {
-            # argon2id_into, never argon2id: the wrapper allocates through
-            # fl_alloc (sigil-argon2.cyr marks it UNSAFE FOR PID 1).
+            # argon2id_into, never argon2id: the wrapper takes an arena of
+            # its own from fl_alloc, and `mem` is already mapped for this.
             var rc = argon2id_into(mem, pw, pw_len, salt, slen, t, m, p, got, glen);
             # Constant-time on the tag compare. Lengths and parameters are
             # public; branching on them leaks nothing.

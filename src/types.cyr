@@ -1392,7 +1392,11 @@ fn health_tracker_record(tracker, service, passed, threshold) {
     }
     var count = map_get(tracker, service);
     count = count + 1;
+    # A tracker outlives the tick that counts into it, so when it grows, the room does not
+    # come from a scope around that tick (1.21.0; `_kept_begin` in src/audit.cyr says why).
+    var kept = alloc_push(fl_allocator());
     map_set(tracker, service, count);
+    if (kept == 0) { alloc_pop(); }
     return count >= threshold;  # 1 = should restart
 }
 
@@ -1551,7 +1555,7 @@ struct FleetRegistration {
 fn now_ms() {
     var buf[16];
     # clock_gettime(CLOCK_REALTIME=0, &timespec)
-    ag_sys_clock_gettime(0, &buf);
+    sys_clock_gettime(0, &buf);
     var sec = load64(&buf);
     var nsec = load64(&buf + 8);
     return sec * 1000 + nsec / 1000000;
@@ -1561,7 +1565,7 @@ fn now_ms() {
 fn monotonic_ms() {
     var buf[16];
     # clock_gettime(CLOCK_MONOTONIC=1, &timespec)
-    ag_sys_clock_gettime(1, &buf);
+    sys_clock_gettime(1, &buf);
     var sec = load64(&buf);
     var nsec = load64(&buf + 8);
     return sec * 1000 + nsec / 1000000;

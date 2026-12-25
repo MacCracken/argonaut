@@ -128,19 +128,18 @@ fn audit_log_entries(log) {
 # `details` box audit_log_record makes is the whole per-record cost: 16 bytes,
 # asserted as a ceiling in tests/tcyr/audit_lifecycle.tcyr. audit_log_record_str
 # has none (tests/tcyr/harden_core.tcyr, C-6).
-var _audit_src_cached = 0;
-var _audit_action_cache[64];
+#
+# Their boxes are static (1.21.0). From alloc() they died with the scope or the
+# reset of whoever recorded first, and every later record hashed what was left.
+var _audit_src_box[2];
+var _audit_action_box[128];  # 64 Str boxes { data, len }
 
 fn audit_log_record(log, service, event_type) {
-    # Caches first, then the per-call box — the order this has always
-    # allocated in. The audit_log_record micro (src/bench_main.cyr, tests/bcyr)
-    # rewinds the bump pointer under the lazily-filled caches every iteration;
-    # in the other order the next iteration's chain entry overwrites them and
-    # the bench crashes. (That bench should warm the caches before it marks.)
-    var source = _audit_source_str();
-    var action = _audit_action_str(event_type);
-    var details = str_from(service);
-    return _audit_append(log, event_type, source, action, details);
+    if (chain_streaming(log) == 1) { return _audit_append(log, event_type, str_from(service)); }
+    var kept = _kept_begin();
+    var head = _audit_append(log, event_type, _audit_text(service));
+    _kept_end(kept);
+    return head;
 }
 
 # audit_log_record with the service name already a Str — the box is BORROWED,
@@ -150,29 +149,55 @@ fn audit_log_record(log, service, event_type) {
 # chain the entry keeps the pointer, so the Str must never be mutated or freed
 # afterwards; a caller with a transient name uses audit_log_record.
 fn audit_log_record_str(log, service, event_type) {
-    var source = _audit_source_str();
-    var action = _audit_action_str(event_type);
-    return _audit_append(log, event_type, source, action, service);
+    if (chain_streaming(log) == 1) { return _audit_append(log, event_type, service); }
+    var kept = _kept_begin();
+    var head = _audit_append(log, event_type, service);
+    _kept_end(kept);
+    return head;
+}
+
+# ⚠ WHAT A RECORD ADDS TO A LOG OUTLIVES THE SCOPE IT WAS MADE IN (1.21.0). A caller may
+# make a log, or an init that holds one, and record into it later inside a scope of its own
+# (alloc_push). An entry the log keeps, and the head hash the next record links to, then
+# went when the scope did, and the next record crashed on what was left of them. So whatever
+# stays on a log is allocated between these two calls, where alloc() means fl_alloc. A
+# streaming log keeps nothing of audit_log_record, which therefore skips them.
+#
+# A log itself lives where its maker made it. alloc_push refuses a seventeenth nested scope;
+# the record then goes to the caller's, and only a push that was taken is popped.
+fn _kept_begin() { return alloc_push(fl_allocator()); }
+
+fn _kept_end(kept) {
+    if (kept == 0) { alloc_pop(); }
+    return 0;
+}
+
+# A Str with its own copy of the C string `s`, for an entry the log keeps.
+fn _audit_text(s) {
+    var view[16];
+    store64(&view, s);
+    store64(&view + 8, strlen(s));
+    return str_clone(&view);
 }
 
 fn _audit_source_str() {
-    if (_audit_src_cached == 0) { _audit_src_cached = str_from("argonaut"); }
-    return _audit_src_cached;
+    store64(&_audit_src_box, "argonaut");
+    store64(&_audit_src_box + 8, 8);
+    return &_audit_src_box;
 }
 
 # Small lazy table keyed by event type. The enum is bounded and small; an
 # out-of-range value falls back to allocating, so a future event type cannot
 # index out of the array.
 fn _audit_action_str(event_type) {
-    var action = 0;
-    if (event_type >= 0 && event_type < 64) {
-        action = load64((&_audit_action_cache) + event_type * 8);
-        if (action == 0) {
-            action = str_from(event_type_str(event_type));
-            store64((&_audit_action_cache) + event_type * 8, action);
-        }
-    } else {
-        action = str_from(event_type_str(event_type));
+    if (event_type < 0 || event_type >= 64) {
+        return str_from(event_type_str(event_type));
+    }
+    var action = (&_audit_action_box) + event_type * 16;
+    if (load64(action) == 0) {
+        var text = event_type_str(event_type);
+        store64(action, text);
+        store64(action + 8, strlen(text));
     }
     return action;
 }
@@ -195,9 +220,10 @@ fn _audit_action_str(event_type) {
 # On a streaming chain the returned hash lives in libro's two-slot scratch
 # (libro 2.10.0): it is valid until the second subsequent append to the same
 # chain. A caller that keeps it longer must copy it.
-fn _audit_append(log, event_type, source, action, details) {
+fn _audit_append(log, event_type, details) {
     var severity = audit_event_severity(event_type);
-    return chain_append_nokeep(log, severity, source, action, details);
+    return chain_append_nokeep(
+      log, severity, _audit_source_str(), _audit_action_str(event_type), details);
 }
 
 fn audit_log_len(log) {
@@ -253,22 +279,24 @@ fn audit_log_query_full(log, source, min_sev, agent, after, before) {
     return chain_query(log, q);
 }
 
-# Record with agent_id
+# Record with agent_id. Returns the entry. On a streaming log too its hash is the head the
+# next record links to, so nothing of it comes from the caller's scope.
 fn audit_log_record_with_agent(log, service, event_type, agent) {
     var severity = audit_event_severity(event_type);
-    var source = str_from("argonaut");
-    var action = str_from(event_type_str(event_type));
-    var details = str_from(service);
-    return chain_append_with_agent(
-      log, severity, source, action, details, str_from(agent));
+    var kept = _kept_begin();
+    var e = chain_append_with_agent(log, severity, _audit_source_str(),
+      _audit_action_str(event_type), _audit_text(service), _audit_text(agent));
+    _kept_end(kept);
+    return e;
 }
 
-# Export audit log to file descriptor as JSONL
+# Export audit log to file descriptor as JSONL. Returns 0, or -1 at the first write
+# that fails (libro 2.15.0 on; before, it was always 0): the file then ends there.
 fn audit_log_export_jsonl(log, fd) {
     return export_jsonl(chain_entries(log), fd);
 }
 
-# Export audit log to file descriptor as CSV
+# Export audit log to file descriptor as CSV. Same answers as the JSONL one.
 fn audit_log_export_csv(log, fd) {
     return export_csv(chain_entries(log), fd);
 }

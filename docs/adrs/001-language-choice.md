@@ -53,4 +53,5 @@ Each goes through a stdlib `sys_*` wrapper, or an arch-dispatched `ag_sys_*` ent
 `src/syscall_compat.cyr`; never a literal syscall number.
 
 Privilege dropping and sandboxing remain the consumer's. They now go through the pre-exec
-hook (ADR-013), which kybernet implements.
+hook (ADR-013), which kybernet implements. Since 1.20.0 argonaut applies a definition's uid, gid
+and groups itself when no hook is registered.

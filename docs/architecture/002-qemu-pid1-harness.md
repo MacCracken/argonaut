@@ -79,33 +79,30 @@ Missing the third marker means one of:
 Harness mode never prints it either. Missing the first two means argonaut crashed during
 init.
 
-## CPU requirement — invariant TSC
+## KVM or TCG
 
-sakshi's `_sk_clock_init` (the tracing / timing library in argonaut's stdlib
-list) panics if CPUID 0x80000007
-EDX bit 8 (invariant TSC) is absent. qemu's TCG emulation
-**does not expose this bit** even with `-cpu max,+invtsc`;
-only KVM with `-cpu host,+invtsc` faithfully passes it
-through from the host CPU. Practical consequence:
+Both scripts use KVM when `/dev/kvm` is readable and writable, and TCG when it is not. Both
+reach every marker. TCG is slower to boot the kernel, so its default timeout is 120 s, against
+15 s and 20 s.
 
-- **Local validation:** needs `/dev/kvm` readable. The harness
-  auto-detects via `[ -r /dev/kvm ]` and selects accel
-  accordingly; runs that fall through to TCG print a clear
-  "harness needs KVM" diagnostic and fail with the
-  invariant-TSC panic.
+- **KVM boots with `-cpu host,+invtsc`,** which passes the host's invariant TSC (CPUID
+  0x80000007 EDX bit 8) to the guest. sakshi, the tracing library in argonaut's stdlib list,
+  then times its events from the TSC, as it does on real hardware.
+- **TCG has no invariant TSC,** whatever `-cpu` asks for. sakshi reads its reference clock for
+  each event instead.
 - **CI:** the `qemu-pid1` job in `.github/workflows/ci.yml` runs the boot test and the
   harness on a GitHub-hosted `ubuntu-26.04` runner. It boots the runner's own kernel and
   opens `/dev/kvm` to the runner user with `chmod 0666`. Not a udev rule: `udevadm trigger`
-  returns before the mode changes, so a check right after it races.
-  - **Skipped, with a warning on the run,** where the runner has no `/dev/kvm` or its CPU
-    reports no invariant TSC (`nonstop_tsc`). Anywhere else, a failure fails CI.
-  - It stays a local gate at every release too.
-- **Real-hardware:** any modern x86_64 host has the bit;
-  not an issue.
+  returns before the mode changes, so a check right after it races. Neither step is ever
+  skipped. It stays a local gate at every release too.
 
-This TCG gap is a real emulator limitation. The aarch64 failures once excused as "qemu-user
-limits" were not: they were real defects, fixed at 1.13.1 (see
-[`001-cross-arch-aarch64.md`](001-cross-arch-aarch64.md)).
+**Until 1.21.0 argonaut could not boot at all without an invariant TSC.** sakshi before 2.6
+exited at its first event there, and init exiting is a kernel panic, so argonaut as PID 1 could
+not start under TCG, or in a virtual machine that does not pass the bit through. The CI job
+skipped both steps on such a runner.
+
+The aarch64 failures once excused as "qemu-user limits" were not: they were real defects, fixed
+at 1.13.1 (see [`001-cross-arch-aarch64.md`](001-cross-arch-aarch64.md)).
 
 ## Kernel + initramfs sizing
 
@@ -119,8 +116,9 @@ Memory: the scripts boot at `-m 256M`, which they have passed since 1.15.5 (cyri
 and the latest pass are in `docs/development/state.md`. The initramfs size depends on the
 host's busybox.
 
-Boot wall time is ~0.3 s under KVM, dominated by kernel load and decompression. Under
-TCG the boot panics on the invariant-TSC check (above), so there is no TCG timing.
+Boot wall time is ~0.3 s under KVM, dominated by kernel load and decompression.
+On a heavily loaded 16-core host the whole harness run, powering off included, took 3 to 20 s
+under KVM and 45 to 53 s under TCG (1.21.0).
 
 ## Re-audit trigger
 

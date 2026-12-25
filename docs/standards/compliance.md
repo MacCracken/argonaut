@@ -21,7 +21,7 @@ How argonaut's controls map to common frameworks. The ratings follow
 | CM-5 | Access Restrictions for Change | Partial (edge only) | Read-only rootfs; `noexec` on `/tmp` and `/var/tmp` |
 | CM-7 | Least Functionality | Full | The boot mode selects a minimal service set (Edge: 1, Recovery: 0) |
 | CP-10 | System Recovery | Partial | Recovery boot mode; an authenticated emergency shell |
-| AC-6 | Least Privilege | Consumer | Per-service capabilities, uid / gid, Landlock and seccomp, applied by the consumer's pre-exec hook. Without a hook, services run as root |
+| AC-6 | Least Privilege | Consumer | Per-service capabilities, uid / gid, Landlock and seccomp, applied by the consumer's pre-exec hook. Without a hook, argonaut applies the definition's uid, gid and groups, and none of the rest; a service that names no uid runs as root |
 | SA-11 | Developer Testing | Full | A `.tcyr` regression test for every behaviour change; every suite runs in CI on each push; aarch64 under qemu-user; a qemu PID-1 harness run at each release. No coverage measurement |
 | SC-13 | Cryptographic Protection | Partial | SHA-256 audit chain; Argon2id emergency credential; dm-verity SHA-256 and LUKS2 (edge) |
 | SC-28 | Information at Rest | Partial (edge only) | LUKS2 encryption of the data partition |

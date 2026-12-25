@@ -8,7 +8,7 @@ fn main() {
     assert_eq(vec_len(min_v), 3, "min 3 svcs");
     assert(svcs_has_name(min_v, "daimon"), "min daimon");
     assert(svcs_has_name(min_v, "agnoshi"), "min agnoshi");
-    # Unreleased (after 1.20.0): agnos-init grants /dev/console, which the console agnoshi opens.
+    # 1.21.0: agnos-init grants /dev/console, which the console agnoshi opens.
     assert(svcs_has_name(min_v, "agnos-init"), "min agnos-init");
     var min_shell_has_init = 0;
     var min_init_oneshot = 0;

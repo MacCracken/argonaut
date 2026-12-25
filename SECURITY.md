@@ -24,15 +24,17 @@ and capability policy, but does not apply it.
 - `fork_exec_service` hands each service definition to a consumer-registered **pre-exec
   hook** in the child, just before `execve`.
 - A hook that fails aborts the service with exit 126 (fail closed).
-- kybernet registers that hook and enforces the policy. With no hook, a service runs with
-  PID 1's privileges.
+- kybernet registers that hook and enforces the policy.
+- With no hook, none of that policy applies. The spawn child sets the uid, gid and groups the
+  definition names, and exits 126 if it cannot. A service that names none runs with PID 1's
+  privileges.
 
 ## Attack Surface
 
 | Area | Risk | Mitigation |
 |------|------|------------|
 | Service execution | Command injection via service definitions | SafeCommand: explicit argv, `execve` directly, no shell |
-| Service confinement | A service runs with more privilege than its policy allows | Not enforced by argonaut. The fail-closed pre-exec hook is where the consumer (kybernet) confines it |
+| Service confinement | A service runs with more privilege than its policy allows | The fail-closed pre-exec hook is where the consumer (kybernet) confines it. argonaut itself applies the definition's resource limits and, when no hook is registered, its uid, gid and groups |
 | Process management | Signalling the wrong process | Never signals a pid it does not own as a child, or pid ≤ 1. Timed children run in their own process group. PID files are read strictly (no symlinks or FIFOs; numeric only) |
 | sd_notify socket | Spoofed `READY` / `MAINPID` / `WATCHDOG` from an untrusted local sender | `SO_PASSCRED` sender check against the service's pids. Truncated datagrams dropped. Passed descriptors closed. At most 32 datagrams per tick |
 | Emergency shell | Unauthorized root shell | Authentication required by default. Credential: salted Argon2id (v1 record, bounded parameters, private `mmap` arena). The legacy unsalted SHA-256 digest is still accepted. Constant-time comparison |
@@ -47,9 +49,8 @@ and capability policy, but does not apply it.
 
 | Version | Supported |
 |---------|-----------|
-| 1.17.x  | Yes |
-| 1.16.x  | Security fixes only |
-| 1.15.x  | Security fixes only (kybernet still pins 1.15.6) |
+| 1.21.x  | Yes |
+| 1.15.x – 1.20.x | Security fixes only (kybernet 1.12.0 pins 1.20.0) |
 | < 1.15  | No |
 
 ## Reporting a Vulnerability

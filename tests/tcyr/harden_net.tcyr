@@ -214,26 +214,26 @@ fn hn_closed_port() {
 fn hn_check_bytes(hc, pid) {
     var svc = str_from("hn");
     execute_health_check(svc, hc, pid);
-    var before = alloc_used();
+    var before = heap_spent();
     var k = 0;
     while (k < 20) {
         execute_health_check(svc, hc, pid);
         k = k + 1;
     }
-    return (alloc_used() - before) / 20;
+    return (heap_spent() - before) / 20;
 }
 
 # Bytes allocated per call by notify_parse(text).
 fn hn_parse_bytes(text) {
     var n = strlen(text);
     notify_parse(text, n);
-    var before = alloc_used();
+    var before = heap_spent();
     var k = 0;
     while (k < 20) {
         notify_parse(text, n);
         k = k + 1;
     }
-    return (alloc_used() - before) / 20;
+    return (heap_spent() - before) / 20;
 }
 
 fn hn_scan(hosts, name) {
@@ -256,6 +256,7 @@ fn hn_sock_path(len) {
 
 fn main() {
     alloc_init();
+    fl_poison_enable();
     var port_slot = alloc(8);
     var aux_slot = alloc(8);
 
@@ -303,20 +304,20 @@ fn main() {
     var miss = str_from("definitely.not.in.hosts.invalid");
     assert(resolve_host_ipv4(lh) >= 0, "A-3: localhost resolves");
     resolve_host_ipv4(miss);
-    var a3_before = alloc_used();
+    var a3_before = heap_spent();
     var a3_i = 0;
     while (a3_i < 50) {
         resolve_host_ipv4(lh);
         a3_i = a3_i + 1;
     }
-    assert_eq(alloc_used() - a3_before, 0, "A-3: 50 resolving lookups allocate 0 bytes");
-    var a3_mbefore = alloc_used();
+    assert_eq(heap_spent() - a3_before, 0, "A-3: 50 resolving lookups allocate 0 bytes");
+    var a3_mbefore = heap_spent();
     a3_i = 0;
     while (a3_i < 50) {
         resolve_host_ipv4(miss);
         a3_i = a3_i + 1;
     }
-    assert_eq(alloc_used() - a3_mbefore, 0, "A-3: 50 missing lookups allocate 0 bytes");
+    assert_eq(heap_spent() - a3_mbefore, 0, "A-3: 50 missing lookups allocate 0 bytes");
 
     # The parsing rules, unchanged by the rewrite, against a crafted file.
     test_group("a3-hosts-scan-rules");
@@ -371,14 +372,14 @@ fn main() {
     var big_last = str_from("alias199");
     var big_miss = str_from("host200");
     assert_eq(hosts_scan(str_data(big), str_len(big), big_last), net10 + 199, "hosts: 200-line file, last alias");
-    var big_before = alloc_used();
+    var big_before = heap_spent();
     var bk = 0;
     while (bk < 20) {
         hosts_scan(str_data(big), str_len(big), big_last);
         hosts_scan(str_data(big), str_len(big), big_miss);
         bk = bk + 1;
     }
-    assert_eq(alloc_used() - big_before, 0, "A-3: a 200-line scan allocates 0 bytes, hit or miss");
+    assert_eq(heap_spent() - big_before, 0, "A-3: a 200-line scan allocates 0 bytes, hit or miss");
 
     # =====================================================================
     # A-5 LOW — the URL path cannot split the request line

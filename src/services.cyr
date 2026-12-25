@@ -129,7 +129,7 @@ enum AgnosIdentity {
 }
 
 # agnos-init (1.15.3): the AGNOS directory layout and device grants, run once before the
-# services that need them: in BOOT_DESKTOP the compositor, and (unreleased, after 1.20.0) in
+# services that need them: in BOOT_DESKTOP the compositor, and (1.21.0) in
 # BOOT_MINIMAL the console agnoshi. /run is a fresh tmpfs every boot, and aethersafha binds its
 # sockets in /run/agnos/agents and /run/agnos/plugins without creating either; devtmpfs makes
 # every device node root 0600, and agnos-init grants /dev/fb0, /dev/input/event* and
@@ -227,9 +227,9 @@ fn default_services(mode) {
 
     # BOOT_MINIMAL: console agnoshi — no aethersafha dep (no Wayland in minimal).
     # Enables boot-to-shell MVP: kernel + kybernet + agnoshi reach a prompt on iron.
-    # Unreleased (after 1.20.0): after agnos-init. agnoshi runs as 1000:1000 with /dev/null
+    # 1.21.0: after agnos-init. agnoshi runs as 1000:1000 with /dev/null
     # on its stdio, and since agnoshi 2.1.2 it opens /dev/console itself, which agnos-init
-    # grants to group 1000 (kybernet, unreleased after 1.12.0); devtmpfs makes it 0600 root.
+    # grants to group 1000 (kybernet, after its 1.12.0); devtmpfs makes it 0600 root.
     if (mode == BOOT_MINIMAL) {
         vec_push(services, _agnos_init_service(BOOT_MINIMAL));
         var min_shell = svc_def_new(

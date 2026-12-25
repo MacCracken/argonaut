@@ -974,16 +974,14 @@ var _rr_out = 0;
 var _rr_pool = 0;
 
 fn _rr_out_vec() {
-    if (_rr_out == 0) { _rr_out = vec_new(); }
+    if (_rr_out == 0) { _rr_out = _kept_vec(); }
     vec_truncate(_rr_out, 0);
     return _rr_out;
 }
 
 fn _rr_slot(i) {
-    if (_rr_pool == 0) { _rr_pool = vec_new(); }
-    if (i == vec_len(_rr_pool)) {
-        vec_push(_rr_pool, alloc(sizeof(ReapResult) + sizeof(CrashAction)));
-    }
+    if (_rr_pool == 0) { _rr_pool = _kept_vec(); }
+    _kept_records(_rr_pool, i + 1, sizeof(ReapResult) + sizeof(CrashAction));
     return vec_get(_rr_pool, i);
 }
 
@@ -991,17 +989,19 @@ fn _rr_slot(i) {
 # demand, the pools settled on whichever tick first had the most probes due, which is
 # timing, so a consumer could not tell a pool growing from a leak. A service exits once
 # per sweep and is probed once per tick, so `n` services can never need more, and the
-# reactor cannot fail on memory for any of it. Unit tests and benches that rewind the
-# arena must call this before they mark: these are global pointers.
+# reactor cannot fail on memory for any of it. None of it is on the alloc() heap (1.21.0,
+# _proc_table_clear), so a caller that rewinds or scopes that heap does not reach it.
 fn _reactor_reserve(n) {
     _reap_reserve(n);
     _hc_pool_reserve(n);
-    for (var i = 0; i < n; i = i + 1) { _rr_slot(i); }
+    if (n > 0) { _rr_slot(n - 1); }
     _vec_room(_rr_out_vec(), n);
     _vec_room(_wd_out_vec(), n);
-    if (_ph_results == 0) { _ph_results = vec_new(); }
+    if (_ph_results == 0) { _ph_results = _kept_vec(); }
+    vec_truncate(_ph_results, 0);
     _vec_room(_ph_results, n);
-    if (_ph_expected == 0) { _ph_expected = vec_new(); }
+    if (_ph_expected == 0) { _ph_expected = _kept_vec(); }
+    vec_truncate(_ph_expected, 0);
     _vec_room(_ph_expected, n);
     return 0;
 }
@@ -1057,7 +1057,7 @@ fn init_reap_services(init) {
             store64(result, svc_def_name(sd));
             store64(result + 8, code);
             store64(result + 16, action);
-            vec_push(results, result);
+            _kept_push(results, result);
         }
     }
 
@@ -1418,7 +1418,7 @@ fn init_should_drop_to_emergency(init) {
 var _wd_out = 0;
 
 fn _wd_out_vec() {
-    if (_wd_out == 0) { _wd_out = vec_new(); }
+    if (_wd_out == 0) { _wd_out = _kept_vec(); }
     vec_truncate(_wd_out, 0);
     return _wd_out;
 }
@@ -1517,7 +1517,7 @@ fn init_check_watchdog(init) {
         }
 
         if (fire == 1) {
-            vec_push(timed_out, svc_def_name(sd));
+            _kept_push(timed_out, svc_def_name(sd));
         }
     }
 
@@ -1707,7 +1707,7 @@ fn _init_health_audit(init, ms, sd, passed, now) {
 }
 
 fn init_poll_health(init, tracker) {
-    if (_ph_results == 0) { _ph_results = vec_new(); }
+    if (_ph_results == 0) { _ph_results = _kept_vec(); }
     vec_truncate(_ph_results, 0);
     var svc_map = load64(init + 16);
     var entries = map_entries(svc_map);
@@ -1742,7 +1742,7 @@ fn init_poll_health(init, tracker) {
                     sakshi_warn(name, strlen(name));
                     _init_health_audit(init, ms, sd, 0, now);
                 }
-                vec_push(_ph_results, result);
+                _kept_push(_ph_results, result);
             }
         }
     }
@@ -1762,7 +1762,7 @@ fn init_poll_health(init, tracker) {
     # landed on it in a PID 1 started with stdin closed.
     var nfd = load64(init + 48);
     if (nfd >= 0) {
-        if (_ph_expected == 0) { _ph_expected = vec_new(); }
+        if (_ph_expected == 0) { _ph_expected = _kept_vec(); }
         vec_truncate(_ph_expected, 0);
         for (var j = 0; j < cap; j = j + 1) {
             var epj = entries + j * 24;
@@ -1772,7 +1772,7 @@ fn init_poll_health(init, tracker) {
             if (pidj > 0) {
                 var stj = managed_svc_state(msj);
                 if (stj == STATE_RUNNING || stj == STATE_STARTING) {
-                    vec_push(_ph_expected, pidj);
+                    _kept_push(_ph_expected, pidj);
                 }
             }
         }

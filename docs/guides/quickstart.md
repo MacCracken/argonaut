@@ -41,7 +41,8 @@ Add `src/edge_boot.cyr`, `src/systemd.cyr` and `src/tmpfiles.cyr` if you use the
 - **Stdlib modules** come from the consumer's own `[deps] stdlib`, never from `include`
   lines in source.
 - **sigil:** from 1.16.2, `src/security.cyr` needs sigil's `dist/sigil-argon2.cyr`. Declare
-  `[deps.sigil]` at libro's sigil tag, as argonaut's own `cyrius.cyml` does.
+  `[deps.sigil]` with that module and libro's four. The tag in your own manifest wins over the
+  one libro asks for, so use libro's or a later one, as argonaut's `cyrius.cyml` does.
 
 ## Boot and manage services
 
@@ -211,5 +212,10 @@ The hook also runs for the service's command health and ready checks, with the s
 definition, so a check is confined as its service is (1.18.0, ADR-015).
 `argonaut_exec_kind()` tells the hook which image is about to exec: `EXEC_SERVICE` or
 `EXEC_HEALTH_CHECK`.
+
+A registered hook also owns the uid, gid and groups the definition names, and has to apply
+them (1.20.0). Without a hook argonaut applies those three itself, and exits 126 if one fails.
+Nothing else confines the service then, and one that names no uid runs with PID 1's privileges.
+
 kybernet's `src/lib/service_sandbox.cyr` is a complete hook. It applies cgroup placement,
-`no_new_privs`, capabilities, Landlock and seccomp, in that order.
+`no_new_privs`, Landlock, capabilities, the uid / gid drop and seccomp.

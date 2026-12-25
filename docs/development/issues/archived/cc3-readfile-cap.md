@@ -1,10 +1,12 @@
 # cc3 Compiler Issues Blocking Full Libro Integration
 
-> **Closed — historical record.** Every issue here was fixed upstream by cc3 3.6.2. The
-> compiler is now `cycc`, the manifest is `cyrius.cyml`, and libro is consumed whole as
-> `dist/libro.cyr`. The two regression tests still pass on the current toolchain:
-> `tests/tcyr/cc3_readfile_cap.tcyr` and `tests/tcyr/cc3_ptr_regression.tcyr`. Version
-> names, counts and paths below are as of the original report.
+> **Closed — historical record. Archived 2026-12-24 (1.21.0).** Issues 1–3 were fixed
+> upstream by cc3 3.6.2, and issue 4 was an include path in the test. The compiler is now
+> `cycc`, the manifest is `cyrius.cyml`, and libro is consumed whole as
+> `dist/libro.cyr`. The regression tests of issues 1–3 pass on cyrius 6.7.24 (3 and 4
+> assertions): `tests/tcyr/cc3_ptr_regression.tcyr` and `tests/tcyr/cc3_readfile_cap.tcyr`.
+> Issue 4's `enum_overflow.tcyr` is no longer in the tree. Version names, counts and paths
+> below are as of the original report.
 
 ## Issue 1: `undefined variable 'ptr'` (3.5.2+)
 

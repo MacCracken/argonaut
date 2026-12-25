@@ -59,7 +59,7 @@ for t in tests/tcyr/*.tcyr; do
     fi
     out=$("$QEMU" "$bin" 2>&1 || true)
     sum=$(echo "$out" | grep -E "^[0-9]+ passed," || true)
-    if echo "$sum" | grep -q "0 failed"; then
+    if echo "$sum" | grep -q ", 0 failed"; then
         pass=$((pass + 1))
         n=$(echo "$sum" | grep -oP "^\d+")
         asserts=$((asserts + n))

@@ -118,6 +118,14 @@ fn vec_contains_str(v, s) {
     return 0;
 }
 
+# What has been spent so far: bytes from alloc(), plus the blocks fl_alloc has out. What
+# argonaut keeps between calls comes from fl_alloc, which alloc_used() does not see, so a
+# test that a path spends nothing takes the difference of this. fl_live_count() counts only
+# blocks taken in poison mode: call fl_poison_enable() first, or it is 0 whatever leaks.
+fn heap_spent() {
+    return alloc_used() + fl_live_count();
+}
+
 fn dummy_svc(name, deps) {
     var sd = svc_def_new(name, str_cat(str_from("test "), name), str_cat(str_from("/usr/bin/"), name));
     store64(sd + 56, RESTART_NEVER);

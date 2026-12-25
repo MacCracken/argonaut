@@ -248,16 +248,14 @@ var _HC_WORDS[16];
 # Safe because PID 1's reactor is single-threaded and `check_command` does not
 # recurse: the command has been fully consumed by `run_safe_cmd_timeout` before
 # the function returns, and nothing retains the SafeCommand or the boxes.
-var _HC_SAFE_CMD = 0;
-var _HC_STRS[16];
+#
+# Both are static, and the args vec comes from fl_alloc (1.21.0): what is kept
+# between calls is not taken from alloc(), see `_proc_table_clear`.
+var _HC_SAFE_CMD[2];         # SafeCommand { binary, args }
+var _HC_STRS[32];            # 16 Str boxes { data, len }
 
 fn _hc_str(slot, cstr_ptr, n) {
-    var box = load64((&_HC_STRS) + slot * 8);
-    if (box == 0) {
-        box = str_new(cstr_ptr, n);
-        store64((&_HC_STRS) + slot * 8, box);
-        return box;
-    }
+    var box = (&_HC_STRS) + slot * 16;
     store64(box, cstr_ptr);
     store64(box + 8, n);
     return box;
@@ -307,17 +305,14 @@ fn check_command_as(svc_def, cmd_str, timeout_ms) {
     # Word lengths, for the reusable Str boxes. Each word is NUL-terminated in
     # place inside _HC_CMD_BUF by the split above.
     var w0 = load64(&_HC_WORDS);
-    var cmd = _HC_SAFE_CMD;
-    if (cmd == 0) {
-        cmd = safe_cmd_new(_hc_str(0, w0, strlen(w0)));
-        _HC_SAFE_CMD = cmd;
-    } else {
-        store64(cmd, _hc_str(0, w0, strlen(w0)));
-        vec_truncate(safe_cmd_args(cmd), 0);
-    }
+    var cmd = &_HC_SAFE_CMD;
+    if (load64(cmd + 8) == 0) { store64(cmd + 8, _kept_vec()); }
+    store64(cmd, _hc_str(0, w0, strlen(w0)));
+    var args = safe_cmd_args(cmd);
+    vec_truncate(args, 0);
     for (var j = 1; j < nwords; j = j + 1) {
         var wj = load64((&_HC_WORDS) + j * 8);
-        safe_cmd_add_arg(cmd, _hc_str(j, wj, strlen(wj)));
+        _kept_push(args, _hc_str(j, wj, strlen(wj)));
     }
 
     # A caller that passes 0/negative gets the HealthCheck default rather than
@@ -352,13 +347,13 @@ var _hc_pool_used = 0;
 
 # One result per probe in a tick, from argonaut_init_new (`_reactor_reserve`).
 fn _hc_pool_reserve(n) {
-    if (_hc_pool == 0) { _hc_pool = vec_new(); }
-    while (vec_len(_hc_pool) < n) { vec_push(_hc_pool, alloc(sizeof(HealthCheckResult))); }
+    if (_hc_pool == 0) { _hc_pool = _kept_vec(); }
+    _kept_records(_hc_pool, n, sizeof(HealthCheckResult));
     return 0;
 }
 
 fn _hc_pool_begin() {
-    if (_hc_pool == 0) { _hc_pool = vec_new(); }
+    if (_hc_pool == 0) { _hc_pool = _kept_vec(); }
     _hc_pool_on = 1;
     _hc_pool_used = 0;
     return 0;
@@ -371,9 +366,7 @@ fn _hc_pool_end() {
 
 fn _hc_result_slot() {
     if (_hc_pool_on == 0) { return alloc(sizeof(HealthCheckResult)); }
-    if (_hc_pool_used == vec_len(_hc_pool)) {
-        vec_push(_hc_pool, alloc(sizeof(HealthCheckResult)));
-    }
+    _hc_pool_reserve(_hc_pool_used + 1);
     var r = vec_get(_hc_pool, _hc_pool_used);
     _hc_pool_used = _hc_pool_used + 1;
     return r;
@@ -395,10 +388,12 @@ fn health_result_new(service, check_type_str, passed, latency, message) {
 # Every check used to `str_from` its type label and its fixed message on every
 # call: 32 of the 80 bytes a TCP tick allocated, once per health poll per
 # service on PID 1's reactor path, in an arena init never resets. A Str over a
-# string literal is immutable, so each one is boxed on first use and shared by
-# every result after it. The result struct itself is fresh per call outside a
-# tick (the health history ring keeps it) and pooled inside one, see above.
-var _HC_CONST[32];
+# string literal is immutable, so each one has one box, filled on first use and
+# shared by every result after it. The boxes are static (1.21.0): one from alloc()
+# died with the caller's scope, `_proc_table_clear`. The result struct itself is
+# fresh per call outside a tick (the health history ring keeps it) and pooled
+# inside one, see above.
+var _HC_CONST[64];           # 32 Str boxes { data, len }
 
 enum HcConst {
     HCS_TYPE_HTTP = 0;
@@ -427,10 +422,10 @@ enum HcConst {
 }
 
 fn _hc_const(slot, cstr) {
-    var s = load64((&_HC_CONST) + slot * 8);
-    if (s == 0) {
-        s = str_from(cstr);
-        store64((&_HC_CONST) + slot * 8, s);
+    var s = (&_HC_CONST) + slot * 16;
+    if (load64(s) == 0) {
+        store64(s, cstr);
+        store64(s + 8, strlen(cstr));
     }
     return s;
 }
@@ -450,37 +445,34 @@ fn _hc_fail(service_name, check_type, slot, cstr) {
       _hc_const(slot, cstr));
 }
 
-# "HTTP <code>" for a parsed status (0..999), boxed once per code in a table
-# allocated on first use; same reasoning as `_HC_CONST`.
-var _hc_status_msgs = 0;
+# "HTTP <code>" for a parsed status (0..999), written once per code into a static
+# table; same reasoning as `_HC_CONST`. 32 bytes a code: the Str { data, len } and
+# its text, at most "HTTP 999" and a NUL.
+var _HC_STATUS[4000];
 
 fn _hc_status_msg(code) {
-    if (_hc_status_msgs == 0) {
-        _hc_status_msgs = alloc(1000 * 8);
-        memset(_hc_status_msgs, 0, 1000 * 8);
-    }
-    var s = load64(_hc_status_msgs + code * 8);
-    if (s == 0) {
-        var msb = str_builder_new();
-        str_builder_add_cstr(msb, "HTTP ");
-        str_builder_add_int(msb, code);
-        s = str_builder_build(msb);
-        store64(_hc_status_msgs + code * 8, s);
+    var s = (&_HC_STATUS) + code * 32;
+    if (load64(s) == 0) {
+        var text = s + 16;
+        memcpy(text, "HTTP ", 5);
+        var n = 5 + fmt_int_buf(code, text + 5);     # writes the NUL too
+        store64(s, text);
+        store64(s + 8, n);
     }
     return s;
 }
 
 # The HTTP arm's host and path, and its request, without a per-call
-# allocation: two Str boxes rewritten in place over the URL's own bytes (the
-# `_hc_str` pattern), and one builder whose length is reset each call — it
-# grows once, to the longest request seen, and is written straight to the
-# socket. Nothing retains any of the three past the call.
-var _HC_HOST_VIEW = 0;
-var _HC_PATH_VIEW = 0;
+# allocation: two static Str boxes rewritten in place over the URL's own bytes
+# (the `_hc_str` pattern), and one builder whose length is reset each call — it
+# grows once, to the longest request seen, through the allocator that made it
+# (fl_alloc, 1.21.0), and is written straight to the socket. Nothing retains any
+# of the three past the call.
+var _HC_HOST_VIEW[2];
+var _HC_PATH_VIEW[2];
 var _HC_REQ_SB = 0;
 
 fn _hc_view(box, p, n) {
-    if (box == 0) { return str_new(p, n); }
     store64(box, p);
     store64(box + 8, n);
     return box;
@@ -681,8 +673,7 @@ fn _execute_health_check(service_name, svc_def, hc, pid) {
         # `resolve_host_ipv4`. Unresolvable inputs short-circuit with
         # a clear message rather than the silent-localhost fallback
         # that shipped pre-1.4.0.
-        var host_str = _hc_view(_HC_HOST_VIEW, url_data + offset, host_end - offset);
-        _HC_HOST_VIEW = host_str;
+        var host_str = _hc_view(&_HC_HOST_VIEW, url_data + offset, host_end - offset);
 
         # LOW-3 (1.5.5 audit): defense-in-depth — block CRLF / NUL /
         # control bytes from reaching the `Host:` header builder.
@@ -704,8 +695,7 @@ fn _execute_health_check(service_name, svc_def, hc, pid) {
         # are not NUL-terminated at its length. An absent path is "/".
         var path = 0;
         if (path_len > 0) {
-            path = _hc_view(_HC_PATH_VIEW, url_data + slash_pos, path_len);
-            _HC_PATH_VIEW = path;
+            path = _hc_view(&_HC_PATH_VIEW, url_data + slash_pos, path_len);
         }
 
         # ⚠ BOUNDED CONNECT — 1.13.10, kybernet audit MEDIUM-4. This was a
@@ -718,7 +708,10 @@ fn _execute_health_check(service_name, svc_def, hc, pid) {
             # Send HTTP GET request. Host: header echoes the
             # configured host (not hardcoded 127.0.0.1) so
             # virtual-host servers route the request correctly.
-            if (_HC_REQ_SB == 0) { _HC_REQ_SB = str_builder_new(); }
+            if (_HC_REQ_SB == 0) {
+                _HC_REQ_SB = str_builder_new_a(fl_allocator());
+                if (_HC_REQ_SB == 0) { _kept_oom(); }
+            }
             var req_sb = _HC_REQ_SB;
             # Empty the reused builder. The stdlib has no clear call; a
             # str_builder keeps its buffer at +0, length at +8 and capacity at
@@ -962,7 +955,12 @@ fn health_history_record(hh, result, threshold) {
     var write_pos = load64(hh + 16);
 
     if (vec_len(results) < capacity) {
+        # A history outlives the check it is given, so when it grows, the room does not come
+        # from a scope around that check (1.21.0; `_kept_begin` in src/audit.cyr says why).
+        # The result itself is the caller's and stays where it is.
+        var kept = alloc_push(fl_allocator());
         vec_push(results, result);
+        if (kept == 0) { alloc_pop(); }
     } else {
         vec_set(results, write_pos, result);
     }
@@ -977,7 +975,7 @@ fn health_history_state(hh)    { return load64(hh + 40); }
 fn health_history_len(hh)      { return vec_len(load64(hh)); }
 
 fn health_history_reset(hh) {
-    store64(hh, vec_new());
+    vec_truncate(load64(hh), 0);
     store64(hh + 16, 0);
     store64(hh + 24, 0);
     store64(hh + 32, 0);
