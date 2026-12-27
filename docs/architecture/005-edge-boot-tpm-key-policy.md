@@ -65,6 +65,19 @@ This is work for kybernet and the provisioning tooling, not for argonaut:
    reached by making a boot step fail still sees PCR values that unseal the key. Step 2
    closes that path for the key; authentication closes it for everything else.
 
+## What no key policy covers: the LUKS2 header
+
+A LUKS2 header is not authenticated. Someone who can write to the disk can change the cipher of the
+data segment to `cipher_null-ecb`. The genuine root still boots, the TPM still releases the key, the
+key still opens the volume, and what the board writes from then on is readable on the disk. The steps
+above do not notice it. argonaut reports `luks_unlocked`, because `cryptsetup open` succeeded. That is
+D-1 of the [2026-12-26 audit](../audit/2026-12-26-audit.md), and it is open.
+
+Until it is repaired:
+- use cryptsetup 2.8.9 or later, which refuses other crafted headers. It accepts this one;
+- after the unlock, check that `cryptsetup status` names the cipher the volume was made with, before
+  anything is written to it. kybernet does this by itself from 1.13.1 on, with the kernel's own table.
+
 ## Why argonaut does not do this itself
 
 - **The dependency:** extending a PCR needs a TPM interface, which means sigil's TPM bundle

@@ -623,9 +623,16 @@ fn test_c7() {
     assert_eq(proc_table_has(svc_def_name(sd)), 1, "c7: tracked in the proc table");
     # Collect it the way the orphan sweep would: outside proc_table_reap.
     _kill_reap(p);
-    var pids[8];
+    # The number twice, as if the kernel gave it to another child within the sweep.
+    var pids[16];
     store64(&pids, p);
-    _init_clear_reaped_pids(init, &pids, 1);
+    store64(&pids + 8, p);
+    var codes[16];
+    store64(&codes, 0);
+    store64(&codes + 8, 3);
+    var results = _rr_out_vec();
+    _init_record_swept(init, results, &pids, &codes, 2);
+    assert_eq(vec_len(results), 1, "c7: the service ended once, with the first of the two");
     assert_eq(managed_svc_pid(ms), 0, "c7: managed pid cleared");
     assert_eq(managed_svc_state(ms), STATE_STOPPED, "c7: state cleared");
     assert_eq(proc_table_has(svc_def_name(sd)), 0, "c7: no stale name->pid entry is left behind");

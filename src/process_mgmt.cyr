@@ -1148,6 +1148,62 @@ fn _kept_map_set(m, key, value) {
     return 0;
 }
 
+# ⚠ WHOEVER REAPS A PROCESS HAS ITS ONLY EXIT STATUS (1.21.1). The sweep with
+# waitpid(-1) takes a tracked process that ended after its own probe, and until 1.21.1
+# it threw the status away. Now it leaves the status in the process's entry, beside the
+# pid, and proc_table_reap returns it as the exit it is. So an entry's value is its pid
+# while nobody has reaped it, and (wait status + 1) x PROC_SWEPT + pid once the sweep has.
+# It is one word because the sweep runs in the supervisor's tick, which must not allocate,
+# and because a new insert under the name then replaces both.
+enum ProcEntry {
+    PROC_SWEPT = 0x100000000;    # above every pid_t
+}
+
+fn _proc_entry_pid(v) {
+    if (v < PROC_SWEPT) { return v; }
+    return v & (PROC_SWEPT - 1);
+}
+
+# How many tracked processes the last sweep took.
+var _proc_swept = 0;
+
+# Leave `status` with the entry that tracks `pid`, if there is one.
+fn _proc_entry_swept(pid, status) {
+    if (g_proc_table == 0) { return 0; }
+    var entries = map_entries(g_proc_table);
+    var cap = map_cap(g_proc_table);
+    for (var i = 0; i < cap; i = i + 1) {
+        var ep = entries + i * 24;
+        if (load64(ep + 16) == 1 && load64(ep + 8) == pid) {
+            store64(ep + 8, (status + 1) * PROC_SWEPT + pid);
+            _proc_swept = _proc_swept + 1;
+        }
+    }
+    return 0;
+}
+
+# A wait status as the exit code on_service_crash takes: what the process passed to
+# exit, or -1 when a signal ended it.
+fn _reap_code(status) {
+    if (WIFEXITED(status)) { return WEXITSTATUS(status); }
+    return -1;
+}
+
+# The value of service `name`'s entry, or 0 when it has none.
+fn _proc_entry(name) {
+    return map_get(g_proc_table, str_data(name));
+}
+
+# The wait status the sweep left in an entry's value.
+fn _proc_entry_status(v) {
+    return v / PROC_SWEPT - 1;
+}
+
+# The same as the exit code on_service_crash takes.
+fn _proc_entry_code(v) {
+    return _reap_code(_proc_entry_status(v));
+}
+
 fn proc_table_init() {
     _proc_pidfd_drop_all();
     _proc_table_clear();
@@ -1178,7 +1234,7 @@ fn proc_table_remove(name) {
 }
 
 fn proc_table_pid(name) {
-    return map_get(g_proc_table, str_data(name));
+    return _proc_entry_pid(_proc_entry(name));
 }
 
 # The pidfd tracking service `name`, or -1 when it has none (the fallback, or
@@ -1310,7 +1366,9 @@ fn proc_table_stop_all(timeout_ms) {
         var name = vec_get(keys, i);
         var pid = map_get(g_proc_table, name);
         var pfd = _proc_pidfd_get(name);
-        if (pid > 0) {
+        if (pid >= PROC_SWEPT) {
+            vec_push(results, _stop_result(name, _proc_entry_code(pid)));
+        } elif (pid > 0) {
             var pbuf[8];
             store64(&pbuf, 0);
             var probe = -1;
@@ -1465,26 +1523,21 @@ fn proc_table_reap() {
         if (load64(ep + 16) == 1) {
             var name = load64(ep);
             var pid = load64(ep + 8);
-            if (pid > 0) {
-                var status_buf[8];
-                store64(&status_buf, 0);
+            if (pid >= PROC_SWEPT) {
+                # The sweep has reaped it, and left its status here.
+                _reap_pair(exited, name, _proc_entry_code(pid));
+            } elif (pid > 0) {
                 # 1.18.0: a pidfd whose process was reaped elsewhere ends the
                 # entry with its status lost (-1). Probing its number could
                 # reap a different child of ours that was given the number.
-                var gone = proc_pidfd_gone(_proc_pidfd_get(name));
-                var ret = 0;
-                if (gone == 1) {
-                    ret = pid;
+                if (proc_pidfd_gone(_proc_pidfd_get(name)) == 1) {
+                    _reap_pair(exited, name, -1);
                 } else {
-                    ret = sys_waitpid(pid, &status_buf, WNOHANG);
-                }
-                if (ret > 0) {
-                    var status = load64(&status_buf);
-                    var code = -1;
-                    if (gone == 0) {
-                        if (WIFEXITED(status)) { code = WEXITSTATUS(status); }
+                    var status_buf[8];
+                    store64(&status_buf, 0);
+                    if (sys_waitpid(pid, &status_buf, WNOHANG) > 0) {
+                        _reap_pair(exited, name, _reap_code(load32(&status_buf)));
                     }
-                    _reap_pair(exited, name, code);
                 }
             }
         }
@@ -1510,36 +1563,43 @@ fn proc_table_reap() {
 # and they accumulate as zombies. This loop drains *any* exited child
 # via `waitpid(-1, ..., WNOHANG)` until ESRCH (-10) or 0 (no waitable).
 # Returns the count of orphans reaped.
-# Reap reparented orphans, RECORDING the pids into a caller-provided buffer.
 #
-# ⚠ THE PIDS MATTER, AND DISCARDING THEM CAUSED A REAL DEFECT. `proc_table_reap`
-# probes each TRACKED pid first and clears that service's entry when the probe
-# reaps it. This sweep runs afterwards and takes everything else — including a
-# tracked service that happened to exit in the window between its own probe and
-# this call. When that happens the service's entry is never cleared: the next
-# tick's `waitpid(pid, WNOHANG)` returns -ECHILD, which is not `> 0`, so
-# `managed_svc_set_pid(ms, 0)` never runs and the entry stays STATE_RUNNING with
-# a dead pid indefinitely (with no health_check there is no watchdog to notice).
+# proc_table_reap_orphans_into also RECORDS the pids, in a caller-provided buffer:
+# `out` is `cap` i64 slots, or 0 to only count. At most 256 children are taken.
 #
-# A stale RUNNING entry holding a freed pid is not merely untidy — any process
-# that later recycles that pid is attributed to that service, which is exactly
-# what sd_notify credential attribution relies on being true.
+# ⚠ THE SWEEP TAKES TRACKED PROCESSES TOO, AND THEIR STATUS MUST NOT BE DROPPED.
+# `proc_table_reap` probes each TRACKED pid; this takes everything else, including a
+# tracked service that ended in the window between its own probe and this call. The
+# status it left is the only one there is, so it goes into the service's entry
+# (`_proc_entry_swept`), and whichever of `proc_table_reap`, `proc_table_stop_all`,
+# `init_stop_service` and the ordered shutdown ends the entry returns it. Until 1.21.1 it
+# was thrown away: they answered -1 for the process, `proc_table_reap` with no pidfd never
+# returned it at all, and init_reap_services lost the exit of the service.
 #
-# `out` is a buffer of `cap` i64 slots, or 0 to only count. Allocation-free by
-# construction: the caller owns the storage.
+# Allocation-free by construction: the caller owns the storage.
 fn proc_table_reap_orphans_into(out, cap) {
+    return _proc_sweep(out, 0, cap);
+}
+
+# The sweep itself. `codes`, or 0, gets each child's exit code beside its pid in `out`.
+fn _proc_sweep(out, codes, cap) {
     var n = 0;
     var draining = 1;
-    var guard = 0;
-    while (draining == 1 && guard < 256) {
+    _proc_swept = 0;
+    while (draining == 1 && n < 256) {
         var status_buf[8];
+        store64(&status_buf, 0);
         var ret = sys_waitpid(-1, &status_buf, WNOHANG);
         if (ret <= 0) { draining = 0; }   # 0 = no exited child; <0 = ECHILD/ESRCH
         else {
-            if (out != 0 && n < cap) { store64(out + n * 8, ret); }
+            var status = load32(&status_buf);
+            _proc_entry_swept(ret, status);
+            if (n < cap) {
+                if (out != 0) { store64(out + n * 8, ret); }
+                if (codes != 0) { store64(codes + n * 8, _reap_code(status)); }
+            }
             n = n + 1;
         }
-        guard = guard + 1;
     }
     return n;
 }

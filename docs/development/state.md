@@ -6,6 +6,14 @@
 
 ## Version
 
+**1.21.1** (`init_reap_services` no longer loses the exit of a service. It asks about each service's
+own pid and then sweeps up every other child. A service that ended between the two was taken by the
+sweep, which dropped its exit status: it was marked stopped, not returned, not audited and never
+restarted. The sweep leaves the status with the process table now, and a stop after a direct call of
+the sweep answers with it. `service_exits.tcyr` holds the
+moment. The release's hardening pass is `docs/audit/2026-12-26-audit.md`; three MEDIUMs and ten LOWs
+of it are open. No public function changes; the pins are 1.21.0's. 51 suites / 2,454 assertions.)
+
 **1.21.0** (cyrius 6.7.24, and what the move uncovered.
 - **What argonaut keeps between calls is off the `alloc()` heap:** its cached strings, buffers,
   reactor pools and process table, and patra's state under the persistent audit log. A caller that
@@ -32,7 +40,9 @@ See CHANGELOG [1.20.0] Breaking.)
 **1.19.0** (the reactor spends nothing. kybernet's PID 1 never resets its arena, and every
 event still took from it: 48 bytes per health probe, pass or fail, 384 per exit, and a builder
 per state change. Past the first event of each kind, a health tick, an exit, a watchdog kill, a
-stop and a restart now allocate nothing, and `reactor_spend.tcyr` requires exactly 0.
+stop and a restart now allocate nothing, and `reactor_spend.tcyr` requires exactly 0. A service with
+a ready check is the exception: 48 bytes per start and 48 per attempt, open as D-10 of the 2026-12-26
+audit.
 `proc_table_reap`, `init_reap_services`, `init_check_watchdog`, `init_enforce_watchdog` and
 `init_poll_health`'s results are valid until the next call; see CHANGELOG [1.19.0] Breaking.)
 
@@ -135,9 +145,9 @@ from 1.17.0 on is in [roadmap.md](roadmap.md).
 
 ## Binary
 
-- **x86_64: 327,264 B**, a statically linked ELF, at 1.21.0
+- **x86_64: 327,264 B**, a statically linked ELF, at 1.21.1, as at 1.21.0
   (`CYRIUS_DCE=1 cyrius build --check-lib-sync src/main.cyr build/argonaut`).
-  3,226 fns are unreachable and 780,920 B of dead code is eliminated.
+  3,222 fns are unreachable and 780,877 B of dead code is eliminated.
   - **−452,536 from 1.20.0's 779,800 B, and the toolchain is the cause.** The 1.20.0 tree with
     its own deps, built by each newer cyrius:
 
@@ -152,25 +162,25 @@ from 1.17.0 on is in [roadmap.md](roadmap.md).
     The new libro and sigil add 8,120 B to the last row, and this release's own changes 4,248 B.
   - **bayan's Unicode tables are gone.** argonaut never read them, and they were about 307 KB
     of the binary from 1.16.3 to 1.20.0. `.rodata` is 6,975 B.
-- **aarch64: 1,384,032 B** at 1.21.0 (`CYRIUS_DCE=1 cyrius build --aarch64 src/main.cyr`), from
-  2,188,552 B. The native compiler (the aarch64-linux tarball's `cycc`) emits the same bytes as
-  this cross-build, which CI requires. 3,224 fns are unreachable and 961,852 B is NOPed. aarch64
+- **aarch64: 1,384,032 B** at 1.21.1 (`CYRIUS_DCE=1 cyrius build --aarch64 src/main.cyr`), as at
+  1.21.0, from 1.20.0's 2,188,552 B. The native compiler (the aarch64-linux tarball's `cycc`) emits the same bytes as
+  this cross-build, which CI requires. 3,220 fns are unreachable and 961,716 B is NOPed. aarch64
   DCE fills dead code with NOPs instead of compacting.
 - **L3 helper: 8,632 B** (15,080 B before), a static ELF (`qemu/helpers/l3-helper`), re-cut under
   6.7.24 with `CYRIUS_DCE=1`. It is bundled into the qemu harness initramfs as `/bin/l3-helper`.
   Its build is warning-free.
-- **`cyrius capacity`** at 1.21.0: `fn_table` 4,167 / 131,072, `string_data`
+- **`cyrius capacity`** at 1.21.1: `fn_table` 4,177 / 131,072, `string_data`
   71,217 / 2,097,152 (382,751 at 1.19.0).
 
 ## Suites
 
-- **x86_64: 50 `.tcyr` suites / 2,124 assertions**, 0 failures (cyrius 6.7.24). 1.20.0 had 49
-  and 1,964. CI also runs `identity` as root, where the drop really happens.
+- **x86_64: 51 `.tcyr` suites / 2,454 assertions**, 0 failures (cyrius 6.7.24). 1.21.0 had 50
+  and 2,124. CI also runs `identity` as root, where the drop really happens.
 - **qemu-user caveats the suites handle:** qemu drops a guest's `RLIMIT_AS`, and reports no
   `MSG_CTRUNC` for SCM_RIGHTS on a SO_PASSCRED socket. `spawn_rlimits` and `deferred_fixes`
   probe the platform for each and assert what it does.
-- **aarch64 (qemu-user, `scripts/aarch64-sweep.sh`): 50 / 50, 2,124 assertions**,
-  identical to x86_64, at 1.21.0. qemu-user 11.1 passes `pidfd_open` and `pidfd_send_signal`
+- **aarch64 (qemu-user, `scripts/aarch64-sweep.sh`): 51 / 51, 2,454 assertions**,
+  identical to x86_64, at 1.21.1. qemu-user 11.1 passes `pidfd_open` and `pidfd_send_signal`
   through, so the sweep runs the pidfd path, not the fallback.
 - **aarch64 on hardware (CI):** `ci.yml`'s `aarch64-native` job runs every suite on a
   GitHub-hosted `ubuntu-26.04-arm` runner, after `cmp`-ing its native build with the
@@ -178,10 +188,11 @@ from 1.17.0 on is in [roadmap.md](roadmap.md).
 - **PID 1 in a pid namespace** (`unshare -Urpf --mount-proc ./build/argonaut`, no
   root needed): the quick check for the supervisor loop. At 1.17.0 it shows 0 idle
   wakeups in 3 s, reaps 300 simultaneous orphans with 0 zombies left, and shuts down
-  cleanly on SIGTERM.
-- **qemu PID-1 harness** (`qemu/pid1-harness-test.sh`, `qemu/boot-test.sh`): at 1.21.0, M3 + L3
+  cleanly on SIGTERM. Two orphans that end within 100 µs of each other can leave one zombie until the
+  next signal: 17 of 2,000 rounds at 1.21.1 (open, D-6 of the 2026-12-26 audit).
+- **qemu PID-1 harness** (`qemu/pid1-harness-test.sh`, `qemu/boot-test.sh`): at 1.21.1, M3 + L3
   end-to-end and the supervisor-loop smoke pass at the scripts' committed `-m 256M`, under KVM
-  and under TCG, with and without an invariant TSC. 1.20.0 could not start without one: sakshi
+  and under TCG; at 1.21.0 also under KVM without an invariant TSC. 1.20.0 could not start without one: sakshi
   exited at its first event, and init exiting is a kernel panic. At 1.16.3 the boot test also
   booted at `-m 128M` and `-m 96M`.
   - **In CI:** the `qemu-pid1` job runs both on `ubuntu-26.04`, on the runner's own kernel, with
@@ -189,6 +200,15 @@ from 1.17.0 on is in [roadmap.md](roadmap.md).
 - **Benches**: `src/bench_main.cyr` — 29 micros, the release gate
   (`scripts/bench-history.sh`); `tests/bcyr/argonaut.bcyr` carries the same 29,
   `tests/bcyr/api.bcyr` 8 more. History in `bench-history.csv`.
+
+### Bench snapshot (1.21.1-reaping, 2026-12-26)
+
+**Verdict: neutral.** 20 alternating rounds of the 1.21.0 and 1.21.1 bench binaries, pinned to one
+core at load 5: every interquartile range of the 29 micros overlaps (`init_new_desktop` 16.96 → 16.92 µs,
+`resolve_order_chain_100` 83.8 → 86.0, `generate_unit` 2.06 → 2.18, `audit_log_record` 2.18 → 2.18).
+`init_reap_services`, which no micro drives, was timed by itself and costs what it did (CHANGELOG
+[1.21.1] Performance). The label row was taken at load 5, pinned, and is the quietest since 1.19.0's (load 15).
+**Next baseline:** compare with this row; `1.21.0-toolchain` was taken at load 55.
 
 ### Bench snapshot (1.21.0-toolchain, 2026-12-25)
 
@@ -281,7 +301,8 @@ Earlier snapshots are in the CHANGELOG's Performance sections; every row is in
 Each item is pinned to a release in [roadmap.md](roadmap.md).
 
 - **The next cyrius pin** has no release number; its target is open.
-- **No release is pinned after 1.21.0.** The work left is Gated.
+- **No release is pinned after 1.21.1.** The work left is the open findings of the 2026-12-26 audit
+  (3 MEDIUM, 10 LOW; roadmap) and what is Gated.
 - **Gated:**
   - the legacy SHA-256 emergency credential (still accepted beside v1 Argon2id), until
     kybernet migrates operators;
@@ -292,6 +313,8 @@ Each item is pinned to a release in [roadmap.md](roadmap.md).
 
 ### Closed recently
 
+- **1.21.1:** the exit of a service that ended between its own pid probe and the orphan sweep, found
+  by kybernet 1.13.0; and two LOWs of the 2026-12-26 audit with it.
 - **1.21.0:**
   - the cyrius pin move to 6.7.24, with libro 2.15.0 and sigil 3.14.10;
   - bayan's Unicode tables, out of the binary (they were Gated on cyrius or sigil);
@@ -335,17 +358,17 @@ Each item is pinned to a release in [roadmap.md](roadmap.md).
 
 ## Pending release
 
-1.21.0 is ready to tag. kybernet's roadmap waits on that tag for the console shell of a
-BOOT_MINIMAL board. No release is pinned after it; the work left is Gated
+1.21.1 is the next to tag. No release is pinned after it; the work left is the open audit findings and what is Gated
 ([roadmap.md](roadmap.md)).
 
 ## Recent shipped
 
 | Releases | Date | Headline |
 |---|---|---|
+| 1.21.1 | 2026-12-27 | `init_reap_services` no longer loses the exit of a service that ended between its own pid probe and the orphan sweep: it was never reported, and never restarted |
 | 1.21.0 | 2026-12-24 | cyrius 6.7.24, libro 2.15.0, sigil 3.14.10; what argonaut keeps is off the `alloc()` heap; the persistent audit log survives a failed write; boots without an invariant TSC; x86_64 binary 779,800 → 327,264 B |
 | 1.20.0 | 2026-11-02 | Service identity: uid, gid, groups and cgroup delegation on the definition; daimon, llm-gateway, aethersafha and agnoshi drop root |
-| 1.19.0 | 2026-11-02 | The reactor spends nothing: health ticks, exits, watchdog kills, stops and restarts allocate 0 past their first event |
+| 1.19.0 | 2026-11-02 | The reactor spends nothing: health ticks, exits, watchdog kills, stops and restarts allocate 0 past their first event, except for a service with a ready check (D-10 of the 2026-12-26 audit) |
 | 1.18.0 | 2026-10-30 | pidfd process identity (ADR-016); command health and ready checks under the service's spawn and hook (ADR-015); the watchdog's unprobed SIGKILL fixed (LOW) |
 | 1.17.2 | 2026-10-30 | Native aarch64 CI and a required aarch64 artifact; qemu PID-1 harness in CI; Ubuntu 26.04, SHA-pinned actions, a verified toolchain install; doc-tree conformance |
 | 1.17.1 | 2026-10-30 | `0 - N` → `-N` at 101 sites in `src/`; no functional change, proven instruction by instruction |
@@ -362,14 +385,14 @@ Everything else is in [CHANGELOG.md](../../CHANGELOG.md).
 
 - **AGNOS boot** — PID 1 / systemd-delegate role
 - **kybernet** (AGNOS's PID 1) uses argonaut's `src/` as a library for service
-  orchestration. Its 1.12.0 pins argonaut **1.20.0** on cyrius 6.7.18.
-  - **Taking 1.21.0 needs cyrius ≥ 6.7.22 and libro ≥ 2.15.0** in its own manifest.
-  - **Against 1.21.0 on 6.7.24** (scratch copy of its tree, `CYRIUS_LOCAL=argonaut`, libro
-    2.15.0, agnostik 2.0.1): it builds, 561,352 B, and its unit suite passes, 1,098 / 1,098.
-    That run used sigil 3.14.8: from 3.14.9 sigil's `sigil-mldsa` and `sigil-tpm` bundles both
+  orchestration. Its 1.13.0 pins argonaut **1.21.0** on cyrius 6.7.24.
+  - **Taking 1.21.1 needs nothing else.** It can then hand the reaping of its services back
+    (kybernet's roadmap): 1.13.0 does it itself, because `init_reap_services` lost exits.
+  - **Against 1.21.1** (scratch copy of its 1.13.0 tree, `CYRIUS_LOCAL=argonaut`): it builds,
+    565,816 B, and its unit suite passes, 1,179 / 1,179.
+  - **It stays on sigil 3.14.8:** from 3.14.9 sigil's `sigil-mldsa` and `sigil-tpm` bundles both
     declare the constant `_SIGIL_LOG_MAX`, and a build that takes both, as kybernet's does, is
     refused.
-  - **Behaviour it will notice** is listed under CHANGELOG [1.21.0] (Breaking, Changed).
   - **It enforces service policy.** Its pre-exec hook (`kyb_pre_exec`,
     `src/lib/service_sandbox.cyr`) applies cgroup placement, `no_new_privs`, Landlock,
     capabilities, the uid / gid drop and seccomp per service, through argonaut's
@@ -383,15 +406,16 @@ Everything else is in [CHANGELOG.md](../../CHANGELOG.md).
 ## Verification
 
 - Linux x86_64 (Arch, kernel 7.3, AMD Ryzen 7 5800H, TSC clocksource) — primary dev host; CI on GitHub-hosted `ubuntu-26.04`
-- aarch64 — cross-build + full `.tcyr` sweep under `qemu-aarch64` on the dev host: **50 / 50, 2,124 assertions at 1.21.0** (cyrius 6.7.24), identical to x86_64. CI builds natively and runs every suite on a GitHub-hosted `ubuntu-26.04-arm` runner, green since 1.17.2. Other hardware (RPi4, Apple Silicon, Graviton / Ampere) is checked by hand with `scripts/aarch64-pi-smoke.sh`. See `docs/architecture/001-cross-arch-aarch64.md` for the surface.
-- qemu PID-1 harness under KVM and under TCG — passes at 1.21.0 at the scripts' committed `-m 256M`. In CI (`qemu-pid1`), green from 1.17.2's release commit on, and never skipped from 1.21.0.
+- aarch64 — cross-build + full `.tcyr` sweep under `qemu-aarch64` on the dev host: **51 / 51, 2,454 assertions at 1.21.1** (cyrius 6.7.24), identical to x86_64. CI builds natively and runs every suite on a GitHub-hosted `ubuntu-26.04-arm` runner, green since 1.17.2. Other hardware (RPi4, Apple Silicon, Graviton / Ampere) is checked by hand with `scripts/aarch64-pi-smoke.sh`. See `docs/architecture/001-cross-arch-aarch64.md` for the surface.
+- qemu PID-1 harness under KVM and under TCG — passes at 1.21.1 at the scripts' committed `-m 256M`. In CI (`qemu-pid1`), green from 1.17.2's release commit on, and never skipped from 1.21.0.
 - PID 1 of an unprivileged pid namespace (`unshare -Urpf`) — idle wakeups, orphan reaping and SIGTERM shutdown, at 1.17.0.
 
 ## Audit cadence
 
 - `docs/audit/` — security audit reports, dated `YYYY-MM-DD-audit.md`
-- Most recent: **`2026-10-14-audit.md` (hardening and optimization pass for 1.16.1)** — 0 CRITICAL / 0 HIGH / 13 MEDIUM / 18 LOW fixed at 1.16.1. Its 6 deferred LOWs and 1 PERF were fixed at 1.16.2, with 2 more LOWs found on the way. The TPM item is documented in architecture note 005. Nothing from the pass is open. Prior: `2026-08-24` (P(-1) for 1.8.6; 9 MEDIUM / 6 LOW / 1 DOC, all closed), `2026-05-11` (1.6.3 closeout), `2026-05-10` (1.5.5 closeout), `2026-04-26` (1.4.0).
-- The 2026-10-14 pass rated reachability three ways (shipped binary, kybernet config, library-only), since kybernet drives most of the lifecycle machinery from PID 1.
-- **Re-audit trigger:** several severities (1.8.6 and 2026-10-14) are bounded by the fact that the shipped PID-1 loop does not call the service-lifecycle machinery (it is library surface for kybernet). **Re-rate them the day the supervisor loop is wired to `init_start_service` / `init_poll_health` / `init_notify_bind`.**
-- Every release's Security section in `CHANGELOG.md` cites its audit. 1.18.0's findings (the
-  two roadmap gaps and the watchdog LOW) are in its CHANGELOG entry; there was no audit pass.
+- Most recent: **`2026-12-26-audit.md` (hardening pass for 1.21.1)** — 0 CRITICAL / 0 HIGH / 3 MEDIUM / 12 LOW. Two LOWs are fixed at 1.21.1. Open: the 3 MEDIUMs, all library-only (D-1 to D-3), and 10 LOWs (D-6 to D-15), one in the shipped binary and five through kybernet's config. Each has a roadmap item. It covers every change since 1.16.2: releases 1.16.3 to 1.21.0 have no audit file.
+- Before it: `2026-10-14-audit.md` (hardening and optimization pass for 1.16.1) — 0 CRITICAL / 0 HIGH / 13 MEDIUM / 18 LOW fixed at 1.16.1. Its 6 deferred LOWs and 1 PERF were fixed at 1.16.2, with 2 more LOWs found on the way. The TPM item is documented in architecture note 005. Nothing from the pass is open. Prior: `2026-08-24` (P(-1) for 1.8.6; 9 MEDIUM / 6 LOW / 1 DOC, all closed), `2026-05-11` (1.6.3 closeout), `2026-05-10` (1.5.5 closeout), `2026-04-26` (1.4.0).
+- Both passes rate reachability three ways (shipped binary, kybernet config, library-only), since kybernet drives most of the lifecycle machinery from PID 1.
+- **Re-audit trigger:** several severities (1.8.6, 2026-10-14 and 2026-12-26) are bounded by the fact that the shipped PID-1 loop does not call the service-lifecycle machinery (it is library surface for kybernet). **Re-rate them the day the supervisor loop is wired to `init_start_service` / `init_poll_health` / `init_notify_bind`.**
+- A release's Security section in `CHANGELOG.md` cites its audit. The findings of 1.16.3 to 1.21.0
+  are in their CHANGELOG entries.

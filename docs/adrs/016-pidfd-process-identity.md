@@ -35,6 +35,12 @@ cannot be reused. So:
 - `proc_pidfd_gone(fd)` answers "reaped elsewhere"; then the number is never probed,
   waited on or signalled. A stop returns -1 at once. `proc_table_reap` ends the entry with
   its status lost (-1). The ordered shutdown marks the member done.
+  - *1.21.1:* argonaut's own `waitpid(-1)` sweep is not "elsewhere". It leaves the status with the
+    entry, and `proc_table_reap`, `proc_table_stop_all`, `init_stop_service` and the ordered
+    shutdown answer with it: the exit code, and for a signal what each of them answers for one it
+    reaped itself. They meet such an entry only after a direct call of `proc_table_reap_orphans` or
+    `proc_table_reap_orphans_into`, because `init_reap_services` ends every entry that its sweep took
+    before it returns.
 - Otherwise the number still names the process, so the B-7 probe and the process-group
   kill (`kill(-pid)`, which no pidfd can express) stay exact.
 - Every signal goes through `proc_send_signal`, which uses the pidfd.
@@ -58,6 +64,8 @@ the probe, as before 1.18.0.
   `argonaut_init_new`, which would have cost every init 0.6-0.7 µs.
 - **Neutral**: a forking service's pid file is read, then its pidfd opened. A number
   recycled between those two steps is still adopted; the pidfd pins whatever was adopted.
+- **Negative**: the pid in a ManagedService's record has no pidfd. A consumer that writes the pid of
+  a service's `MAINPID=` there gives argonaut a bare number (2026-12-26 audit, D-15).
 
 ## Alternatives Considered
 

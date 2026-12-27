@@ -1,0 +1,709 @@
+# service_exits.tcyr — every exit of a service is reported, whenever it happens. (1.21.1)
+#
+# init_reap_services asks about each service's own pid first and then takes whatever is
+# left with waitpid(-1). A service that ends between the two is taken by that sweep, which
+# threw its status away: the service was marked stopped, no result was returned, and no
+# restart policy was asked. So it stayed down for good.
+#
+# ⚠ THE MOMENT IS HELD, NOT RACED. This file's sys_waitpid ends the processes it was given
+# when a sweep begins, after every pid has been asked about, and waits until each one can be
+# reaped. What happens is the same on every machine, however fast. The last group starts a
+# service that ends at once, over and over, with nothing held, and counts.
+include "tests/test_header.cyr"
+
+# The processes to end at the next waitpid(-1): se_held of them, and what ends each one, a
+# pipe to write to or 0 for SIGKILL.
+var se_pids[8];
+var se_pipes[8];
+var se_held = 0;
+var se_stolen = 0;      # one of them, or 0, that something else reaps then
+var se_reused = 0;      # and the child, or 0, that se-fail's number names after that
+var se_waits = 0;       # how often sys_waitpid was called
+
+# The stdlib's sys_waitpid, which it replaces (last definition wins, so the test build
+# prints a `duplicate fn` warning more), with the moment in it.
+fn sys_waitpid(pid, status_ptr, options) {
+    se_waits = se_waits + 1;
+    if (pid == -1 && se_held > 0) {
+        var n = se_held;
+        se_held = 0;
+        for (var i = 0; i < n; i = i + 1) { se_end(load64(&se_pids + i * 8), load64(&se_pipes + i * 8)); }
+        if (se_stolen != 0) { syscall(SYS_WAIT4, se_stolen, 0, 0, 0); }
+        if (se_reused != 0) { map_set(g_proc_table, "se-fail", se_reused); }
+        se_stolen = 0;
+        se_reused = 0;
+    }
+    return syscall(SYS_WAIT4, pid, status_ptr, options, 0);
+}
+
+var se_kills = 0;       # how many signals argonaut sent by number
+
+# The stdlib's sys_kill, replaced in the same way: argonaut's signals by number are counted,
+# and one to -1, 0 or 1 (every process there is, the suite's own group, init) is not sent.
+fn sys_kill(pid, sig) {
+    if (sig != 0) { se_kills = se_kills + 1; }
+    if (pid >= -1 && pid <= 1) { return -AG_ESRCH; }
+    return syscall(SYS_KILL, pid, sig);
+}
+
+# Wait until the child `pid` can be reaped, and leave it (waitid with WNOWAIT). A state of Z
+# in /proc is not enough: a process with threads, as every one under qemu-user, shows it
+# before its last thread is gone. The bound is for a suite that is broken.
+fn se_ended(pid) {
+    var info[128];               # siginfo_t
+    for (var t = 0; t < 5000; t = t + 1) {
+        store64(&info, 0);
+        # P_PID, and WNOHANG | WEXITED | WNOWAIT. Its first word is SIGCHLD when it has one.
+        syscall(SYS_WAITID, 1, pid, &info, 0x01000005, 0);
+        if (load32(&info) == SIGCHLD) { return 1; }
+        sleep_ms(2);
+    }
+    assert(0, "a process did not end when it was told to");
+    return 0;
+}
+
+# End `pid`, through its pipe or with SIGKILL, and wait until it has ended.
+fn se_end(pid, pipe) {
+    if (pipe != 0) {
+        sys_write(pipe, "x", 1);
+        sys_close(pipe);
+    } else {
+        syscall(SYS_KILL, pid, SIGKILL);
+    }
+    se_ended(pid);
+    return 0;
+}
+
+# End `pid` when the next sweep begins.
+fn se_hold(pid, pipe) {
+    store64(&se_pids + se_held * 8, pid);
+    store64(&se_pipes + se_held * 8, pipe);
+    se_held = se_held + 1;
+    return 0;
+}
+
+# The write end of the last child's pipe.
+var se_pipe = 0;
+
+# A child that exits with `code` once it is told to through se_pipe.
+fn se_child(code) {
+    var fds[8];
+    if (sys_pipe(&fds) != 0) { return -1; }
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_close(load32(&fds + 4));
+        var b[8];
+        sys_read(load32(&fds), &b, 1);
+        sys_exit(code);
+    }
+    sys_close(load32(&fds));
+    se_pipe = load32(&fds + 4);
+    return pid;
+}
+
+# A process that leads a group of its own, as a service of argonaut's does, with a child in it.
+# Only a signal ends them, or a minute.
+fn se_family() {
+    var fds[8];
+    if (sys_pipe(&fds) != 0) { return -1; }
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_setsid();
+        if (sys_fork() > 0) { sys_write(load32(&fds + 4), "x", 1); }
+        sleep_ms(60000);
+        sys_exit(0);
+    }
+    var b[8];
+    sys_read(load32(&fds), &b, 1);           # both are there
+    sys_close(load32(&fds));
+    sys_close(load32(&fds + 4));
+    return pid;
+}
+
+var se_parent = 0;      # the parent of the last se_stranger
+
+# A process that is not this one's child, but that of a child which stays. It exits with 6
+# once it is told to through se_pipe. Its parent then exits with 6 too, or with 1 when
+# something else ended it.
+fn se_stranger() {
+    var fds[8];
+    var told[8];
+    if (sys_pipe(&fds) != 0) { return -1; }
+    if (sys_pipe(&told) != 0) { return -1; }
+    var b[8];
+    se_parent = sys_fork();
+    if (se_parent == 0) {
+        sys_close(load32(&fds + 4));
+        var pid = sys_fork();
+        if (pid == 0) {
+            sys_read(load32(&fds), &b, 1);
+            sys_exit(6);
+        }
+        store64(&b, pid);
+        sys_write(load32(&told + 4), &b, 8);
+        syscall(SYS_WAIT4, pid, &b, 0, 0);
+        if (load32(&b) == 6 * 256) { sys_exit(6); }
+        sys_exit(1);
+    }
+    store64(&b, -1);
+    sys_read(load32(&told), &b, 8);
+    sys_close(load32(&told));
+    sys_close(load32(&told + 4));
+    # The read end stays open here: a write must not end the suite when nobody reads it.
+    se_pipe = load32(&fds + 4);
+    return load64(&b);
+}
+
+# Give the service `name` a process, as argonaut's start does: in the record and in the
+# process table. Returns its ManagedService.
+fn se_run(init, name, pid) {
+    var ms = init_get_service(init, name);
+    proc_table_insert(svc_def_name(managed_svc_def(ms)), pid);
+    managed_svc_set_pid(ms, pid);
+    managed_svc_set_started(ms, _init_mono_ms());
+    managed_svc_set_state(ms, STATE_RUNNING);
+    return ms;
+}
+
+fn se_svc(cfg, name, binary, arg) {
+    var sd = svc_def_new(str_from(name), str_from("service exits"), str_from(binary));
+    if (arg != 0) { vec_push(svc_def_args(sd), str_from(arg)); }
+    svc_def_set_restart_policy(sd, RESTART_ON_FAILURE);
+    vec_push(config_services(cfg), sd);
+    return sd;
+}
+
+# An init with an audit log in memory and the services of these tests.
+fn se_init() {
+    var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
+    config_set_audit_retain(cfg, 1);
+    se_svc(cfg, "se-clean", "/bin/true", 0);
+    se_svc(cfg, "se-fail", "/bin/false", 0);
+    se_svc(cfg, "se-killed", "/bin/sleep", "600");
+    se_svc(cfg, "se-stays", "/bin/sleep", "600");
+    return argonaut_init_new(cfg);
+}
+
+# The result for the service `name`, or 0.
+fn se_result(results, name) {
+    for (var i = 0; i < vec_len(results); i = i + 1) {
+        if (str_eq_cstr(load64(vec_get(results, i)), name) == 1) { return vec_get(results, i); }
+    }
+    return 0;
+}
+
+fn se_code(result) {
+    if (result == 0) { return -999; }
+    return load64(result + 8);
+}
+
+fn se_action(result) {
+    if (result == 0) { return -999; }
+    return load64(load64(result + 16));
+}
+
+# How many records of the event `action` the service `name` has.
+fn se_recorded(init, name, action) {
+    var entries = audit_log_entries(init_audit_log(init));
+    var n = 0;
+    for (var i = 0; i < vec_len(entries); i = i + 1) {
+        var e = vec_get(entries, i);
+        if (str_eq_cstr(audit_entry_service(e), name) == 1 && str_eq_cstr(audit_entry_action(e), action) == 1) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+fn se_tracked(ms) { return proc_table_has(svc_def_name(managed_svc_def(ms))); }
+
+# =========================================================================
+# Services that end when the sweep begins
+# =========================================================================
+
+# Three services and an orphan end after every pid was asked about, in one call.
+fn test_at_the_sweep(what) {
+    test_group(what);
+    var init = se_init();
+    var clean = se_run(init, "se-clean", se_child(0));
+    se_hold(managed_svc_pid(clean), se_pipe);
+    var fail = se_run(init, "se-fail", se_child(3));
+    se_hold(managed_svc_pid(fail), se_pipe);
+    # And two that argonaut started itself.
+    assert(init_start_service(init, "se-killed") > 0, "sweep: a service started");
+    var killed = init_get_service(init, "se-killed");
+    se_hold(managed_svc_pid(killed), 0);
+    assert(init_start_service(init, "se-stays") > 0, "sweep: another started");
+    var stays = init_get_service(init, "se-stays");
+    se_hold(se_child(7), se_pipe);
+
+    var r = init_reap_services(init);
+    assert_eq(se_held, 0, "sweep: they ended when it began");
+    assert_eq(vec_len(r), 3, "sweep: all three exits are returned");
+    assert_eq(se_code(se_result(r, "se-clean")), 0, "sweep: a clean end is 0");
+    assert_eq(se_action(se_result(r, "se-clean")), CRASH_IGNORE, "sweep: which on-failure does not restart");
+    assert_eq(se_code(se_result(r, "se-fail")), 3, "sweep: a failure has its exit code");
+    assert_eq(se_action(se_result(r, "se-fail")), CRASH_RESTART, "sweep: and is restarted");
+    if (se_result(r, "se-fail") != 0) {
+        assert(load64(load64(se_result(r, "se-fail") + 16) + 8) > 0, "sweep: after its backoff");
+    }
+    assert_eq(se_code(se_result(r, "se-killed")), -1, "sweep: one that a signal ended is -1");
+    assert_eq(se_action(se_result(r, "se-killed")), CRASH_RESTART, "sweep: and is restarted");
+
+    assert_eq(managed_svc_state(clean), STATE_STOPPED, "sweep: the clean one is stopped");
+    assert_eq(managed_svc_state(fail), STATE_FAILED, "sweep: the failed one is failed");
+    assert_eq(managed_svc_state(killed), STATE_FAILED, "sweep: and so is the killed one");
+    assert_eq(managed_svc_pid(clean) + managed_svc_pid(fail) + managed_svc_pid(killed), 0, "sweep: none keeps a pid");
+    assert_eq(se_tracked(clean) + se_tracked(fail) + se_tracked(killed), 0, "sweep: nor a place in the table");
+    assert_eq(se_recorded(init, "se-clean", "Stopped(0)"), 1, "sweep: the clean end is audited");
+    assert_eq(se_recorded(init, "se-fail", "CrashDetected"), 1, "sweep: the failure is audited");
+    assert_eq(se_recorded(init, "se-killed", "CrashDetected"), 1, "sweep: and the killed one, once");
+
+    assert_eq(managed_svc_state(stays), STATE_RUNNING, "sweep: the service that did not end runs on");
+    assert_eq(se_tracked(stays), 1, "sweep: and is tracked");
+    assert_eq(init_last_orphan_count(), 4, "sweep: the count is of all that the sweep took");
+    assert_eq(vec_len(init_reap_services(init)), 0, "sweep: the next call has nothing to return");
+    assert_eq(init_last_orphan_count(), 0, "sweep: and took nothing");
+
+    assert(init_start_service(init, "se-killed") > 0, "sweep: the killed one starts again");
+    assert_eq(vec_len(init_reap_services(init)), 0, "sweep: and is not taken for its last run");
+    assert_eq(managed_svc_state(killed), STATE_RUNNING, "sweep: it runs");
+    init_stop_all(init, 5000);
+    return 0;
+}
+
+# The supervisor's tick runs for the life of the system, so an exit at the sweep takes no
+# memory for good, and a tick asks once per service, once for each child that the sweep
+# takes and once to know that there is no other.
+fn test_cost() {
+    test_group("what-a-tick-costs");
+    var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
+    se_svc(cfg, "se-fail", "/bin/false", 0);
+    se_svc(cfg, "se-stays", "/bin/sleep", "600");
+    var init = argonaut_init_new(cfg);
+    var spent = 0;
+    var ok = 1;
+    for (var i = 0; i < 23; i = i + 1) {
+        if (i == 3) { spent = heap_spent(); }
+        var ms = se_run(init, "se-fail", se_child(1));
+        se_hold(managed_svc_pid(ms), se_pipe);
+        if (vec_len(init_reap_services(init)) != 1) { ok = 0; }
+    }
+    assert_eq(ok, 1, "cost: every sweep returned its exit");
+    assert_eq(heap_spent() - spent, 0, "cost: twenty exits at the sweep spend nothing");
+    assert(init_start_service(init, "se-stays") > 0, "cost: a service that runs");
+    se_waits = 0;
+    assert_eq(vec_len(init_reap_services(init)), 0, "cost: nothing ended");
+    assert_eq(se_waits, 2, "cost: which takes two waitpid calls to know");
+    se_end(se_child(0), se_pipe);
+    se_waits = 0;
+    assert_eq(vec_len(init_reap_services(init)), 0, "cost: an orphan is no exit of a service");
+    assert_eq(se_waits, 3, "cost: and takes one call more, not one per service");
+    init_stop_all(init, 5000);
+    return 0;
+}
+
+# A run that lasted clears the restart count before the policy is asked, here too.
+fn test_long_run() {
+    test_group("a-long-run-that-ends-at-the-sweep");
+    var init = se_init();
+    # A machine that has just booted has not been up for as long as the window.
+    while (monotonic_ms() <= RESTART_STABLE_MS) { sleep_ms(50); }
+    var ms = se_run(init, "se-fail", se_child(1));
+    managed_svc_set_restarts(ms, load64(svc_def_restart_config(managed_svc_def(ms))));
+    managed_svc_set_started(ms, _init_mono_ms() - RESTART_STABLE_MS);
+    se_hold(managed_svc_pid(ms), se_pipe);
+    var r = init_reap_services(init);
+    assert_eq(managed_svc_restarts(ms), 0, "long: the count is cleared");
+    assert_eq(se_action(se_result(r, "se-fail")), CRASH_RESTART, "long: so it is restarted, not given up");
+
+    ms = se_run(init, "se-fail", se_child(1));
+    managed_svc_set_restarts(ms, load64(svc_def_restart_config(managed_svc_def(ms))));
+    se_hold(managed_svc_pid(ms), se_pipe);
+    r = init_reap_services(init);
+    assert_eq(se_action(se_result(r, "se-fail")), CRASH_GIVE_UP, "long: a short run at the limit is given up");
+    return 0;
+}
+
+# A service whose record names another process than the one argonaut started, as after
+# sd_notify's MAINPID=. The end of either is the service's, once. When it is the named one's,
+# the process argonaut tracks, its child, is ended with it, or a restart would make a second
+# copy.
+fn test_two_processes(what) {
+    test_group(what);
+    var init = se_init();
+    var started = se_family();
+    var ms = se_run(init, "se-fail", started);
+    var named = se_child(5);
+    managed_svc_set_pid(ms, named);
+    se_end(named, se_pipe);
+    var r = init_reap_services(init);
+    assert_eq(vec_len(r), 1, "named: its end is returned");
+    assert_eq(se_code(se_result(r, "se-fail")), 5, "named: with its exit code");
+    assert_eq(managed_svc_state(ms), STATE_FAILED, "named: the service has failed");
+    assert_eq(managed_svc_pid(ms), 0, "named: and keeps no pid");
+    assert_eq(se_tracked(ms), 0, "named: the process argonaut started is not tracked any more");
+    assert_eq(se_recorded(init, "se-fail", "CrashDetected"), 1, "named: one record");
+    assert_eq(se_ended(started), 1, "named: because it was ended");
+    var results = 0;
+    var orphans = 0;
+    var deadline = monotonic_ms() + 10000;
+    while (orphans < 2 && monotonic_ms() < deadline) {
+        results = results + vec_len(init_reap_services(init));
+        orphans = orphans + init_last_orphan_count();
+        sleep_ms(1);
+    }
+    assert_eq(orphans, 2, "named: with what it had started itself");
+    assert_eq(results, 0, "named: and their ends are orphans'");
+
+    # One that leads no group, as a daemon read from a pid file may.
+    started = se_child(4);
+    ms = se_run(init, "se-fail", started);
+    named = se_child(5);
+    managed_svc_set_pid(ms, named);
+    se_end(named, se_pipe);
+    assert_eq(se_code(se_result(init_reap_services(init), "se-fail")), 5, "named: once more");
+    assert_eq(se_ended(started), 1, "named: it is ended without a group");
+    assert_eq(vec_len(init_reap_services(init)), 0, "named: and is an orphan");
+
+    # So a restart leaves one copy.
+    var first = init_start_service(init, "se-killed");
+    assert(first > 0, "named: argonaut starts a service");
+    named = se_child(5);
+    managed_svc_set_pid(init_get_service(init, "se-killed"), named);
+    se_end(named, se_pipe);
+    r = init_reap_services(init);
+    assert_eq(se_action(se_result(r, "se-killed")), CRASH_RESTART, "named: which is to be restarted");
+    assert_eq(se_ended(first), 1, "named: its first process has ended");
+    assert(init_restart_service(init, "se-killed", 1000) > 0, "named: the second starts");
+    assert_eq(vec_len(init_reap_services(init)), 0, "named: and the first one's end is not its");
+    assert_eq(init_get_service_state(init, "se-killed"), STATE_RUNNING, "named: it runs");
+    init_stop_all(init, 5000);
+
+    # No signal goes to a number that may be someone else's by now: the process that
+    # argonaut started ends when the sweep begins, and something else reaps it.
+    var bystander = se_child(0);             # a child that runs on, in the suite's own group
+    var bystander_pipe = se_pipe;
+    started = se_child(4);
+    ms = se_run(init, "se-fail", started);
+    se_hold(started, se_pipe);
+    se_stolen = started;
+    # The number is another child's then. Only a pidfd can tell.
+    if (argonaut_pidfd_enabled() == 1) { se_reused = bystander; }
+    named = se_child(5);
+    managed_svc_set_pid(ms, named);
+    se_end(named, se_pipe);
+    se_kills = 0;
+    r = init_reap_services(init);
+    assert_eq(se_code(se_result(r, "se-fail")), 5, "gone: the exit is returned");
+    assert_eq(se_kills, 0, "gone: and nothing is signalled");
+
+    # Nor when the entry holds no process, or there is none.
+    for (var i = 0; i < 2; i = i + 1) {
+        if (i == 0) { proc_table_insert(svc_def_name(managed_svc_def(ms)), -1); }
+        managed_svc_set_state(ms, STATE_RUNNING);
+        named = se_child(5);
+        managed_svc_set_pid(ms, named);
+        se_end(named, se_pipe);
+        r = init_reap_services(init);
+        assert_eq(se_code(se_result(r, "se-fail")), 5, "none: the exit is returned");
+        assert_eq(se_kills, 0, "none: and nothing is signalled");
+    }
+    se_end(bystander, bystander_pipe);
+    assert_eq(vec_len(init_reap_services(init)), 0, "none: the suite's own child is an orphan");
+
+    # The one argonaut started ends at the sweep.
+    ms = se_run(init, "se-fail", se_child(4));
+    se_hold(managed_svc_pid(ms), se_pipe);
+    named = se_child(5);
+    var named_pipe = se_pipe;
+    managed_svc_set_pid(ms, named);
+    r = init_reap_services(init);
+    assert_eq(se_code(se_result(r, "se-fail")), 4, "started: its end is returned, with its code");
+    assert_eq(managed_svc_pid(ms), 0, "started: and the record keeps no pid");
+    se_end(named, named_pipe);
+    assert_eq(vec_len(init_reap_services(init)), 0, "started: the other one's end is an orphan's");
+
+    # Both end at the sweep.
+    ms = se_run(init, "se-fail", se_child(4));
+    se_hold(managed_svc_pid(ms), se_pipe);
+    named = se_child(5);
+    se_hold(named, se_pipe);
+    managed_svc_set_pid(ms, named);
+    r = init_reap_services(init);
+    assert_eq(vec_len(r), 1, "both: one service, one exit");
+    assert_eq(se_code(se_result(r, "se-fail")), 4, "both: the code of the one argonaut started");
+    assert_eq(init_last_orphan_count(), 2, "both: and both were taken");
+    return 0;
+}
+
+# The named process of a forking service ends. What argonaut tracks for it is what its pid
+# file named: a daemon that has left its parent is argonaut's child by then, and is ended. A
+# stale file can name a process that is none, and that one is not signalled.
+fn test_forking(what) {
+    test_group(what);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "/tmp/argonaut-exits-");
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, ".pid");
+    var file = str_builder_build(sb);
+    var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
+    var stale = se_svc(cfg, "se-stale", "/bin/true", 0);
+    svc_def_set_service_type(stale, SVC_FORKING);
+    svc_def_set_pid_file(stale, file);
+    var daemon = se_svc(cfg, "se-daemon", "/bin/sh", "-c");
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, "/bin/sleep 600 & echo $! > ");
+    str_builder_add(sb, file);
+    vec_push(svc_def_args(daemon), str_builder_build(sb));
+    svc_def_set_service_type(daemon, SVC_FORKING);
+    svc_def_set_pid_file(daemon, file);
+    var init = argonaut_init_new(cfg);
+
+    var stranger = se_stranger();
+    var stranger_pipe = se_pipe;
+    sb = str_builder_new();
+    str_builder_add_int(sb, stranger);
+    var text = str_builder_build(sb);
+    assert(file_write_all(str_data(file), str_data(text), str_len(text)) > 0, "stale: the file names a stranger");
+    assert_eq(init_start_service(init, "se-stale"), stranger, "stale: which argonaut takes for the daemon");
+    var ms = init_get_service(init, "se-stale");
+    var named = se_child(5);
+    managed_svc_set_pid(ms, named);
+    se_end(named, se_pipe);
+    se_kills = 0;
+    var r = init_reap_services(init);
+    assert_eq(se_code(se_result(r, "se-stale")), 5, "stale: the named process's exit is returned");
+    assert_eq(se_tracked(ms), 0, "stale: the stranger is not tracked any more");
+    assert_eq(se_kills, 0, "stale: nothing is signalled by number");
+    se_end(se_parent, stranger_pipe);
+    var st[8];
+    assert_eq(syscall(SYS_WAIT4, se_parent, &st, 0, 0), se_parent, "stale: its parent saw it end");
+    assert_eq(WEXITSTATUS(load32(&st)), 6, "stale: by itself, so it had lived on");
+
+    sys_unlink(str_data(file));
+    var pid = init_start_service(init, "se-daemon");
+    assert(pid > 1, "daemon: a service that forks starts");
+    ms = init_get_service(init, "se-daemon");
+    named = se_child(5);
+    managed_svc_set_pid(ms, named);
+    se_end(named, se_pipe);
+    r = init_reap_services(init);
+    assert_eq(se_code(se_result(r, "se-daemon")), 5, "daemon: the named process's exit is returned");
+    assert_eq(se_ended(pid), 1, "daemon: and the daemon is ended");
+    assert_eq(vec_len(init_reap_services(init)), 0, "daemon: whose end is an orphan's");
+    sys_unlink(str_data(file));
+    return 0;
+}
+
+# =========================================================================
+# More children than one sweep takes
+# =========================================================================
+
+# `n` children that have ended, none of them a service's.
+fn se_zombies(n) {
+    for (var i = 0; i < n; i = i + 1) {
+        var pid = sys_fork();
+        if (pid == 0) { sys_exit(0); }
+        if (pid < 0) { return 0; }
+        if (se_ended(pid) == 0) { return 0; }
+    }
+    return 1;
+}
+
+fn test_full_sweep() {
+    test_group("a-full-sweep");
+    var init = se_init();
+    # The kernel gives out the oldest child first. One service is in the sweep's 256, the
+    # other is behind them.
+    var early = se_run(init, "se-fail", se_child(3));
+    se_hold(managed_svc_pid(early), se_pipe);
+    assert_eq(se_zombies(260), 1, "full: 260 orphans");
+    var late = se_run(init, "se-clean", se_child(9));
+    se_hold(managed_svc_pid(late), se_pipe);
+    var r = init_reap_services(init);
+    assert_eq(init_last_orphan_count(), 256, "full: a full sweep still says 256, a service among them");
+    assert_eq(se_code(se_result(r, "se-fail")), 3, "full: the service in it is returned");
+    assert_eq(se_code(se_result(r, "se-clean")), 9, "full: and so is the one behind it");
+    assert_eq(vec_len(r), 2, "full: nothing else is");
+    assert_eq(vec_len(init_reap_services(init)), 0, "full: the second sweep has no service");
+    assert_eq(init_last_orphan_count(), 5, "full: and takes the orphans that were left");
+
+    # A service's named process is in the sweep's 256, and the one argonaut started ends behind
+    # them. It has ended by itself, so nothing is signalled.
+    var named = se_child(5);
+    var named_pipe = se_pipe;
+    assert_eq(se_zombies(255), 1, "full: 255 orphans");
+    var ms = se_run(init, "se-fail", se_child(3));
+    se_hold(managed_svc_pid(ms), se_pipe);
+    managed_svc_set_pid(ms, named);
+    se_end(named, named_pipe);
+    se_kills = 0;
+    r = init_reap_services(init);
+    assert_eq(init_last_orphan_count(), 256, "full: a full sweep once more");
+    assert_eq(se_code(se_result(r, "se-fail")), 5, "full: the named process's exit is returned");
+    assert_eq(se_kills, 0, "full: and nothing is signalled");
+    assert_eq(vec_len(init_reap_services(init)), 0, "full: the other one's end is not a second exit");
+    assert_eq(init_last_orphan_count(), 0, "full: and leaves no zombie");
+    return 0;
+}
+
+# =========================================================================
+# A caller of the process table itself
+# =========================================================================
+
+# proc_table_reap asks, the process ends, proc_table_reap_orphans_into takes it, and the
+# next proc_table_reap must still return its exit.
+fn test_table(what) {
+    test_group(what);
+    proc_table_init();
+    var name = str_from("se-direct");
+    var out[16];
+    for (var i = 0; i < 3; i = i + 1) {
+        var want = 0;               # a clean end, then a failure, then SIGKILL
+        if (i == 1) { want = 3; }
+        if (i == 2) { want = -1; }
+        var pid = se_child(want);
+        proc_table_insert(name, pid);
+        assert_eq(vec_len(proc_table_reap()), 0, "table: it still runs");
+        if (want < 0) { se_pipe = 0; }
+        se_end(pid, se_pipe);
+        assert_eq(proc_table_reap_orphans_into(&out, 2), 1, "table: the sweep takes it");
+        assert_eq(load64(&out), pid, "table: and says which it was");
+        assert_eq(proc_table_pid(name), pid, "table: its entry stays, with its pid");
+        var r = proc_table_reap();
+        assert_eq(vec_len(r), 1, "table: until the next reap returns it");
+        if (vec_len(r) == 1) { assert_eq(load64(vec_get(r, 0) + 8), want, "table: with its exit code"); }
+        assert_eq(proc_table_has(name), 0, "table: then the entry is gone");
+        assert_eq(vec_len(proc_table_reap()), 0, "table: and it is not returned twice");
+    }
+
+    # Counting only, and a new process under the name before anyone asked.
+    var old = se_child(3);
+    proc_table_insert(name, old);
+    se_end(old, se_pipe);
+    assert_eq(proc_table_reap_orphans_into(0, 4), 1, "table: with no room for pids it is counted");
+    var next = se_child(6);
+    proc_table_insert(name, next);
+    assert_eq(vec_len(proc_table_reap()), 0, "table: a new process does not end with the old one's status");
+    assert_eq(proc_table_pid(name), next, "table: it is the one tracked");
+    se_end(next, se_pipe);
+    assert_eq(proc_table_reap_orphans(), 1, "table: and is taken in its turn");
+    var all = proc_table_stop_all(1000);
+    assert_eq(vec_len(all), 1, "table: a stop of everything returns it");
+    if (vec_len(all) == 1) { assert_eq(load64(vec_get(all, 0) + 8), 6, "table: with its exit code"); }
+    assert_eq(proc_table_count(), 0, "table: and the table is empty");
+
+    # More children than there is room for.
+    assert_eq(se_zombies(2), 1, "table: two orphans");
+    store64(&out + 8, 77);
+    assert_eq(proc_table_reap_orphans_into(&out, 1), 2, "table: both are taken and counted");
+    assert_eq(load64(&out + 8), 77, "table: within the room it was given");
+
+    # A pid that is none is given back as it was put in.
+    proc_table_insert(name, -1);
+    assert_eq(proc_table_pid(name), -1, "table: -1 stays -1");
+    assert_eq(vec_len(proc_table_reap()), 0, "table: and is never reaped");
+    proc_table_remove(name);
+    return 0;
+}
+
+# A service that a direct sweep took is stopped, by itself or with all the others. The answer
+# and the record are those of one that nobody had reaped.
+fn test_stop_after_sweep(what) {
+    test_group(what);
+    for (var i = 0; i < 6; i = i + 1) {
+        var want = 0;               # a clean end, then a failure, then SIGKILL
+        if (i / 2 == 1) { want = 7; }
+        if (i / 2 == 2) { want = 137; }
+        var record = "Stopped(0)";
+        if (want != 0) { record = "Stopped(fail)"; }
+        var init = se_init();
+        var ms = se_run(init, "se-fail", se_child(want));
+        if (want == 137) { se_pipe = 0; }
+        se_end(managed_svc_pid(ms), se_pipe);
+        assert_eq(proc_table_reap_orphans(), 1, "stop: the sweep takes the service");
+        se_kills = 0;
+        if (i % 2 == 0) {
+            assert_eq(init_stop_service(init, "se-fail", 1000), want, "stop: its exit code is the answer");
+        } else {
+            var all = init_stop_all(init, 1000);
+            assert_eq(vec_len(all), 1, "stop: a shutdown returns it");
+            if (vec_len(all) == 1) { assert_eq(load64(vec_get(all, 0) + 8), want, "stop: with its exit code"); }
+        }
+        assert_eq(se_recorded(init, "se-fail", record), 1, "stop: and that is what is audited");
+        assert_eq(se_recorded(init, "se-fail", "TimeoutKilled"), 0, "stop: not a kill");
+        assert_eq(se_kills, 0, "stop: nothing is signalled");
+        assert_eq(managed_svc_state(ms), STATE_STOPPED, "stop: the service is stopped");
+        assert_eq(se_tracked(ms) + managed_svc_pid(ms), 0, "stop: and has no process");
+    }
+    return 0;
+}
+
+# =========================================================================
+# Nothing held
+# =========================================================================
+
+# 1.21.0 returned 242 of these exits in one run.
+fn test_count() {
+    test_group("started-and-ended-300-times");
+    var init = se_init();
+    var ms = init_get_service(init, "se-fail");
+    var returned = 0;
+    var right = 0;
+    for (var i = 0; i < 300; i = i + 1) {
+        if (init_start_service(init, "se-fail") > 0) {
+            var over = 0;
+            var deadline = monotonic_ms() + 10000;
+            while (over == 0 && monotonic_ms() < deadline) {
+                var r = init_reap_services(init);
+                if (vec_len(r) == 1) {
+                    returned = returned + 1;
+                    if (se_code(se_result(r, "se-fail")) == 1) { right = right + 1; }
+                }
+                if (managed_svc_pid(ms) == 0) { over = 1; }
+            }
+        }
+    }
+    assert_eq(returned, 300, "count: every exit is returned");
+    assert_eq(right, 300, "count: with its exit code");
+    assert_eq(se_recorded(init, "se-fail", "CrashDetected"), 300, "count: and audited");
+    return 0;
+}
+
+# A sweep by a process that tracks nothing yet.
+fn test_no_table() {
+    test_group("before-there-is-a-table");
+    assert_eq(g_proc_table, 0, "none: no table");
+    se_end(se_child(2), se_pipe);
+    assert_eq(proc_table_reap_orphans(), 1, "none: the sweep takes the child");
+    assert_eq(proc_table_reap_orphans(), 0, "none: and has no other");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    fl_poison_enable();
+    test_no_table();
+    test_at_the_sweep("three-exits-at-the-sweep");
+    var with_pidfds = argonaut_set_pidfd_enabled(0);
+    test_at_the_sweep("three-exits-at-the-sweep, without pidfds");
+    argonaut_set_pidfd_enabled(with_pidfds);
+    test_cost();
+    test_long_run();
+    test_two_processes("a-service-with-another-main-process");
+    test_forking("a-forking-service-with-another-main-process");
+    test_full_sweep();
+    test_table("the-process-table");
+    test_stop_after_sweep("a-stop-after-a-direct-sweep");
+    argonaut_set_pidfd_enabled(0);
+    test_two_processes("a-service-with-another-main-process, without pidfds");
+    test_forking("a-forking-service-with-another-main-process, without pidfds");
+    test_table("the-process-table, without pidfds");
+    test_stop_after_sweep("a-stop-after-a-direct-sweep, without pidfds");
+    argonaut_set_pidfd_enabled(with_pidfds);
+    test_count();
+    return assert_summary();
+}
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

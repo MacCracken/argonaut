@@ -31,7 +31,7 @@ the CHANGELOG.
 | Measure | Detail |
 |---------|--------|
 | SafeCommand | Every external command is an explicit `{binary, args}` executed by `run_safe_cmd_timeout` (or, for a service's command check, `run_check_as`, which adds the service's environment, limits and pre-exec hook: ADR-015). It resolves the binary against a fixed PATH, puts the child in its own process group, calls `execve` directly with no shell, and waits against a deadline, killing the whole group on timeout |
-| systemd unit generation | Escaping per setting: `%` doubled everywhere; `$` doubled on Exec lines; `"` and `\` escaped inside `Environment=`; a lone `;` written as `\;`; newlines folded. Keys and dependency names are validated, not escaped. A non-absolute binary is refused |
+| systemd unit generation | Escaping per setting: `%` doubled everywhere; `$` doubled on Exec lines; `"` and `\` escaped inside `Environment=`; a lone `;` written as `\;`; newlines folded. Keys and dependency names are validated, not escaped. A non-absolute binary is refused. A NUL byte and a trailing backslash are not handled yet (Known Gaps) |
 | Device paths | `validate_device_path` requires `/dev/`, has no `..`, and allows a character whitelist only |
 | dm-verity / LUKS parameters | The root hash must be 64 hex digits (`is_hex64`). Mapper names are validated (`validate_mapper_name`; no leading `-`), and `--` precedes positional arguments |
 | tmpfiles | Entries must be absolute with no `..` (`validate_tmpfile_entries`). `tmpfiles_apply` walks every path component with `openat(O_PATH|O_DIRECTORY|O_NOFOLLOW)` and creates with `mkdirat` / `symlinkat` / `mknodat`. It sets owner and mode on an `O_NOFOLLOW` fd, and never follows a symlink. Modes are rendered in octal |
@@ -43,7 +43,7 @@ the CHANGELOG.
 |---------|--------|
 | dm-verity | `veritysetup open` with `--restart-on-corruption`. A verity failure stops the edge boot before LUKS |
 | Read-only rootfs | The root is remounted read-only, and writable state goes on tmpfs overlays with size limits and explicit modes. `/tmp` and `/var/tmp` are `noexec,nosuid,nodev` (sticky); `/var/run` and `/var/log` are `nosuid,nodev,mode=0755` |
-| LUKS2 | `cryptsetup open --type luks2 --token-only --token-id 0 --tries 1 --`: the key comes only from the volume's token, with one attempt and no passphrase fallback |
+| LUKS2 | `cryptsetup open --type luks2 --token-only --token-id 0 --tries 1 --`: the key comes only from the volume's token, with one attempt and no passphrase fallback. That the open succeeds does not prove that the volume is encrypted (Known Gaps) |
 | TPM key-release policy | **Not argonaut's.** Which boot states the TPM releases the key to is set at enrolment, which kybernet owns. `pcr_bindings` is a read-out set, not a sealing policy. See [architecture note 005](../architecture/005-edge-boot-tpm-key-policy.md) |
 | Boot budget | `EdgeBootConfig.max_boot_ms`; the result reports `within_budget` |
 
@@ -57,7 +57,7 @@ the CHANGELOG.
 | Resource limits | Applied in the child before the pre-exec hook, as soft and hard limit; a refused limit fails the start closed with 126 (1.17.0, ADR-014) |
 | Env files | Regular files only, opened non-blocking (a FIFO cannot hang PID 1), at most 8 KiB, valid variable names only; a bad file refuses the start or fails it closed (1.17.0) |
 | Service names | Registration refuses a name outside `[A-Za-z0-9._-]`, empty, `.`, or holding `..`, and audits the refusal (`EVT_REGISTRATION_REFUSED`, 1.17.0) |
-| Start and stop bounds | Oneshot and forking starts have a 90 s default timeout. Stops escalate from SIGTERM to a process-group SIGKILL |
+| Start and stop bounds | Oneshot and forking starts have a 90 s default timeout. A stop that times out escalates from SIGTERM to SIGKILL: to the process group in the ordered shutdown, to the process alone in `init_stop_service` and `proc_table_stop_all` |
 | Restarts | Exponential backoff with a 100 ms floor, inside a restart window. `max_restarts` gives up, and the give-up is audited (`EVT_RESTART_LIMIT`) |
 | Watchdog | An authenticated `WATCHDOG=1` refreshes the deadline from `watchdog_ms`; a service that misses it is killed and audited |
 | Ordered shutdown | `init_execute_shutdown` stops services in reverse dependency waves within one budget. Every service ends STOPPED and audited |
@@ -71,7 +71,7 @@ the CHANGELOG.
 | Sender authentication | `notify_try_recv_authenticated` accepts a datagram only from one of the service's pids |
 | Malformed input | Truncated datagrams (`MSG_TRUNC` / `MSG_CTRUNC`) are dropped. `MAINPID` is strictly parsed |
 | Passed descriptors | Any `SCM_RIGHTS` descriptor is closed before the verdict (1.16.2) |
-| Flooding | At most 32 datagrams per supervisor tick |
+| Flooding | At most 32 datagrams per supervisor tick. That bounds the time, not the memory (Known Gaps) |
 | Unauthenticated receive | Removed at 1.17.0: `notify_try_recv` / `notify_drain` skipped sender authentication. `notify_try_recv_authenticated` is the only receive |
 
 ### 5. Emergency shell
@@ -122,6 +122,10 @@ the CHANGELOG.
 | Gap | Severity | Status |
 |-----|----------|--------|
 | No confinement without a hook | High (by design) | Without a registered pre-exec hook no seccomp, Landlock or capability policy applies, and a service whose definition names no uid runs as root. kybernet registers it |
+| A LUKS2 volume that stores plaintext can be reported as unlocked | Medium | The header is not authenticated, and argonaut takes a successful `cryptsetup open` as proof. Library-only. D-1 of the [2026-12-26 audit](../audit/2026-12-26-audit.md); use cryptsetup 2.8.9 or later |
+| A NUL byte in service text injects unit directives | Medium | Library-only (`generate_unit`). D-2 |
+| A service can grow PID 1's memory through notify datagrams | Medium | Library-only: no known consumer binds argonaut's socket. D-3 |
+| Ten smaller findings of the same audit | Low | D-6 to D-15, each with a roadmap item. One is in the shipped binary (a zombie can stay until the next signal), five are reached through kybernet's config |
 | PID reuse on a kernel without pidfd | Low | Before Linux 5.3 argonaut falls back to probe-then-signal (ADR-016), exact only while argonaut is its children's only reaper |
 | Log rotation | Low | Modelled only; not applied (`LogConfig`) |
 | Legacy emergency credential | Low | Unsalted SHA-256 is still accepted beside Argon2id; retirement is gated on kybernet |

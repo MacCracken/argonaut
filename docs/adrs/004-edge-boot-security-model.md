@@ -50,3 +50,9 @@ Edge boot enforces a layered security model:
   mode (1.16.1).
 - **Unlock flags:** the unlock runs `cryptsetup open --type luks2 --token-only --token-id
   0 --tries 1 --`.
+
+## Update (2026-12-26)
+
+- **"Physical disk extraction yields nothing" holds for a volume nobody changed.** Someone who can
+  write to the disk can change its LUKS2 header so that later writes are stored in plaintext, and the
+  unlock still succeeds (D-1 of the [2026-12-26 audit](../audit/2026-12-26-audit.md), open).

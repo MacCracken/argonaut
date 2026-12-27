@@ -843,10 +843,15 @@ fn init_stop_service(init, name, timeout_ms) {
     }
 
     var svc_name = svc_def_name(sd);
-    var pid = proc_table_pid(svc_name);
+    var entry = _proc_entry(svc_name);
     var code = 0;
-    if (pid > 0) {
-        code = process_stop_fd(pid, proc_table_pidfd(svc_name), timeout_ms);
+    if (entry > 0) {
+        if (entry >= PROC_SWEPT) {
+            # 1.21.1: a direct call of the sweep has reaped it, and left its status here.
+            code = _wait_status_code(_proc_entry_status(entry));
+        } else {
+            code = process_stop_fd(entry, proc_table_pidfd(svc_name), timeout_ms);
+        }
         proc_table_remove(svc_name);
     }
 
@@ -907,13 +912,6 @@ fn init_restart_service(init, name, stop_timeout_ms) {
 # Service reaping
 # =========================================================================
 
-# Clear any managed service whose pid appears in a reaped-orphan list.
-#
-# Walks the service map in place (entries stride 24: key, value, occupied) —
-# no map_keys, no allocation; see init_check_watchdog for the same treatment.
-# The entry is moved to STATE_STOPPED rather than STATE_FAILED: the exit status
-# went to the orphan sweep, so there is no code to judge it by, and inventing
-# a failure would restart services that exited cleanly.
 # How many reparented orphans the most recent init_reap_services collected.
 #
 # ⚠ THE NUMBER ALWAYS EXISTED AND WAS ALWAYS THROWN AWAY. `init_reap_services`
@@ -923,47 +921,14 @@ fn init_restart_service(init, name, stop_timeout_ms) {
 # children therefore produced no evidence anywhere: not in argonaut's return, not
 # in the consumer's reaper, which found nothing left to reap.
 #
+# It counts all that the sweep took: a service that ended at that moment is in it as well as
+# in the results, and 256 means the sweep was full and may have left some.
+#
 # Read it immediately after init_reap_services; it is overwritten on the next
 # call.
 var _init_last_orphans = 0;
 
 fn init_last_orphan_count() { return _init_last_orphans; }
-
-fn _init_clear_reaped_pids(init, pids, n) {
-    var svc_map = load64(init + 16);
-    if (svc_map == 0) { return 0; }
-    var entries = map_entries(svc_map);
-    var cap = map_cap(svc_map);
-    var cleared = 0;
-
-    var now = _init_mono_ms();
-
-    for (var i = 0; i < cap; i = i + 1) {
-        var ep = entries + i * 24;
-        if (load64(ep + 16) != 1) { continue; }
-        var ms = load64(ep + 8);
-        if (ms == 0) { continue; }
-        var pid = managed_svc_pid(ms);
-        if (pid <= 0) { continue; }
-
-        var hit = 0;
-        for (var j = 0; j < n; j = j + 1) {
-            if (load64(pids + j * 8) == pid) { hit = 1; }
-        }
-        if (hit == 1) {
-            # 1.16.1 audit C-7: drop the proc-table entry too. Clearing only the
-            # ManagedService left the name->pid mapping behind; the watchdog
-            # walks the proc table, and a later reuse of that pid would be
-            # attributed to — and signalled as — this service.
-            proc_table_remove(svc_def_name(managed_svc_def(ms)));
-            managed_svc_settle_restarts(ms, now);       # C-2: a run ended
-            managed_svc_set_pid(ms, 0);
-            managed_svc_set_state(ms, STATE_STOPPED);
-            cleared = cleared + 1;
-        }
-    }
-    return cleared;
-}
 
 # What init_reap_services returns (1.19.0). ⚠ CONTRACT: the vec and its results are
 # valid until the NEXT call, the same rule as init_poll_health. One record per exit
@@ -1006,61 +971,132 @@ fn _reactor_reserve(n) {
     return 0;
 }
 
-fn init_reap_services(init) {
-    var exited = proc_table_reap();
-    # M3: drain orphans whose original parents exited (services that
-    # re-fork, daemons whose parents exit). Tracked PIDs handled above;
-    # this catches anything reparented to us via PR_SET_CHILD_SUBREAPER
-    # (or our PID-1 status, when graduated).
-    # ⚠ RECORD THE ORPHAN PIDS AND RECONCILE THE SERVICE TABLE AGAINST THEM.
-    # A tracked service that exits in the window between proc_table_reap's probe
-    # of its pid and this sweep is collected HERE, not there — and until 1.13.5
-    # its pid was discarded, so its entry was never cleared. The next probe
-    # returns -ECHILD (not > 0), the entry stays STATE_RUNNING holding a freed
-    # pid forever, and any process that recycles that pid is then attributed to
-    # that service. Static buffer: this runs on the supervisor tick and must not
-    # allocate (the 1.13.4 leak class).
-    var orphans[2048];                       # 2048 BYTES == 256 i64 slots (rule 2)
-    var on = proc_table_reap_orphans_into(&orphans, 256);
-    _init_last_orphans = on;
-    if (on > 0) { _init_clear_reaped_pids(init, &orphans, on); }
+# Record that the run of service `ms` ended with `code`, and add what its restart policy
+# says to `results`.
+fn _init_record_exit(init, results, ms, code) {
+    var sd = managed_svc_def(ms);
+    # C-2: settle BEFORE on_service_crash — that is where GIVE_UP is
+    # decided, so a long stable run must already have cleared the count.
+    managed_svc_settle_restarts(ms, _init_mono_ms());
+    managed_svc_set_pid(ms, 0);
+    if (code == 0) {
+        managed_svc_set_state(ms, STATE_STOPPED);
+        _init_audit_s(init, sd, EVT_STOPPED_OK);
+    } else {
+        managed_svc_set_state(ms, STATE_FAILED);
+        _init_audit_s(init, sd, EVT_CRASH_DETECTED);
+        sakshi_warn(str_data(svc_def_name(sd)), str_len(svc_def_name(sd)));
+    }
 
+    var result = _rr_slot(vec_len(results));
+    var action = on_service_crash_into(ms, code, result + sizeof(ReapResult));
+    store64(result, svc_def_name(sd));
+    store64(result + 8, code);
+    store64(result + 16, action);
+    _kept_push(results, result);
+    return 0;
+}
+
+# The same for everything proc_table_reap returns now.
+fn _init_record_reaped(init, results) {
+    var exited = proc_table_reap();
+    for (var i = 0; i < vec_len(exited); i = i + 1) {
+        var pair = vec_get(exited, i);
+        var ms = init_get_service(init, str_data(load64(pair)));
+        if (ms != 0) { _init_record_exit(init, results, ms, load64(pair + 8)); }
+    }
+    return 0;
+}
+
+# End the process that argonaut tracks for service `name`, when the one that the service
+# named has ended (_init_record_swept). That exit is reported and may start the service
+# again, and its entry goes with the run: left alive, this process would be a second copy
+# that no stop, watchdog or shutdown reaches. SIGKILL, to its process group too, without
+# waiting: the next sweep reaps it as an orphan.
+#
+# Only argonaut's own running child, as for every stop (process_stop_fd): the pidfd says
+# whether the number is still its own, and the B-7 probe whether it is a child. The entry
+# of a forking service is what its pid file named, and a stale file can name a process that
+# argonaut never started. That one is let go.
+fn _init_end_started(name) {
+    var pid = proc_table_pid(name);
+    if (pid <= 1) { return 0; }          # no entry; never kill(0) / kill(-1)
+    var pidfd = proc_table_pidfd(name);
+    if (proc_pidfd_gone(pidfd) == 1) { return 0; }
+    var st[8];
+    if (sys_waitpid(pid, &st, WNOHANG) != 0) { return 0; }
+    sys_kill(-pid, SIGKILL);
+    proc_send_signal(pidfd, pid, SIGKILL);
+    return 0;
+}
+
+# And for the services whose ManagedService holds the pid of one of the `n` children that
+# the sweep took. That is another process than the one in the proc table when the service
+# named it (sd_notify's MAINPID=) and a consumer took it into the record. Its end is the
+# service's: one exit per service per call, and the process argonaut tracks is ended when it
+# is argonaut's child.
+#
+# The other way round, when the process argonaut started ends first, its end is the
+# service's too, and the named one is let go: argonaut does not act on MAINPID= itself, so
+# it cannot tell a daemon that has left its parent from a service that is over.
+#
+# Walks the service map in place (entries stride 24: key, value, occupied) —
+# no map_keys, no allocation; see init_check_watchdog for the same treatment.
+fn _init_record_swept(init, results, pids, codes, n) {
+    var svc_map = load64(init + 16);
+    if (svc_map == 0) { return 0; }
+    var entries = map_entries(svc_map);
+    var cap = map_cap(svc_map);
+
+    for (var i = 0; i < cap; i = i + 1) {
+        var ep = entries + i * 24;
+        if (load64(ep + 16) != 1) { continue; }
+        var ms = load64(ep + 8);
+        if (ms == 0) { continue; }
+        var pid = managed_svc_pid(ms);
+        for (var j = 0; j < n; j = j + 1) {
+            if (load64(pids + j * 8) == pid) {
+                # 1.16.1 audit C-7: drop the proc-table entry too. Clearing only the
+                # ManagedService left the name->pid mapping behind; the watchdog
+                # walks the proc table, and a later reuse of that pid would be
+                # attributed to — and signalled as — this service.
+                var sname = svc_def_name(managed_svc_def(ms));
+                _init_end_started(sname);
+                proc_table_remove(sname);
+                _init_record_exit(init, results, ms, load64(codes + j * 8));
+                pid = 0;                 # once: no child has pid 0
+            }
+        }
+    }
+    return 0;
+}
+
+# Reap every child that has ended, and return the exits of services among them.
+#
+# ⚠ A SERVICE THAT ENDS BETWEEN ITS OWN PROBE AND THE SWEEP IS AN EXIT LIKE ANY OTHER
+# (1.21.1). The sweep takes it, and with it the only exit status there is. Until 1.21.1
+# that status was dropped: the service was marked stopped, no result was returned, so no
+# restart policy was asked, and nothing was audited. Now the sweep leaves the status with
+# the process table, which is asked again when it took a tracked process.
+fn init_reap_services(init) {
     # 2026-08-24 audit HIGH-2: the PID-1 supervisor loop calls this every 100 ms
     # and discards the return, so an unconditional vec_new() here was pure
     # bump-arena growth in a process that never exits. The vec is reused now,
     # so no tick allocates, idle or not.
     var results = _rr_out_vec();
+    _init_record_reaped(init, results);
 
-    for (var i = 0; i < vec_len(exited); i = i + 1) {
-        var pair = vec_get(exited, i);
-        var name = str_data(load64(pair));
-        var code = load64(pair + 8);
-
-        var ms = init_get_service(init, name);
-        if (ms != 0) {
-            var sd = managed_svc_def(ms);
-            # C-2: settle BEFORE on_service_crash — that is where GIVE_UP is
-            # decided, so a long stable run must already have cleared the count.
-            managed_svc_settle_restarts(ms, _init_mono_ms());
-            managed_svc_set_pid(ms, 0);
-            if (code == 0) {
-                managed_svc_set_state(ms, STATE_STOPPED);
-                _init_audit_s(init, sd, EVT_STOPPED_OK);
-            } else {
-                managed_svc_set_state(ms, STATE_FAILED);
-                _init_audit_s(init, sd, EVT_CRASH_DETECTED);
-                sakshi_warn(name, strlen(name));
-            }
-
-            var result = _rr_slot(vec_len(results));
-            var action = on_service_crash_into(ms, code, result + sizeof(ReapResult));
-            store64(result, svc_def_name(sd));
-            store64(result + 8, code);
-            store64(result + 16, action);
-            _kept_push(results, result);
-        }
-    }
-
+    # M3: drain orphans whose original parents exited (services that
+    # re-fork, daemons whose parents exit). Tracked PIDs handled above;
+    # this catches anything reparented to us via PR_SET_CHILD_SUBREAPER
+    # (or our PID-1 status, when graduated). Static buffers: this runs on
+    # the supervisor tick and must not allocate (the 1.13.4 leak class).
+    var pids[2048];                          # 2048 BYTES == 256 i64 slots (rule 2)
+    var codes[2048];
+    var n = _proc_sweep(&pids, &codes, 256);
+    _init_last_orphans = n;
+    if (_proc_swept > 0) { _init_record_reaped(init, results); }
+    if (n > 0) { _init_record_swept(init, results, &pids, &codes, n); }
     return results;
 }
 
@@ -1191,7 +1227,8 @@ fn _sd_stop_wave(init, svc_map, wave, deadline, results) {
         managed_svc_set_state(ms, STATE_STOPPING);
         # The proc table holds the pid argonaut forked; a forking service's
         # entry is its pid-file pid. The ManagedService pid is the fallback.
-        var pid = proc_table_pid(sname);
+        var entry = _proc_entry(sname);
+        var pid = _proc_entry_pid(entry);
         var pfd = -1;
         if (pid > 0) {
             pfd = proc_table_pidfd(sname);
@@ -1200,7 +1237,11 @@ fn _sd_stop_wave(init, svc_map, wave, deadline, results) {
         }
         var m = _sd_member(ms, pid, pfd);
         vec_push(members, m);
-        if (pid <= 1) {
+        if (entry >= PROC_SWEPT) {
+            # 1.21.1: as in init_stop_service.
+            store64(m + 24, _wait_status_code(_proc_entry_status(entry)));
+            store64(m + 16, 1);
+        } elif (pid <= 1) {
             store64(m + 16, 1);              # nothing to signal; never kill(-1) / init
         } else {
             # 1.16.1 audit B-7, as process_stop: probe before the first signal.

@@ -10,13 +10,13 @@ is pinned in [`roadmap.md`](../development/roadmap.md).
 
 | Feature | Status |
 |---------|--------|
-| Zombie reaping | **Implemented.** `init_reap_services` plus the orphan sweep `proc_table_reap_orphans`, with PR_SET_CHILD_SUBREAPER enrolment (1.5.0). argonaut's own PID-1 loop reaps on SIGCHLD from a signalfd (1.6.0+) |
+| Zombie reaping | **Implemented.** `init_reap_services` plus the orphan sweep `proc_table_reap_orphans`, with PR_SET_CHILD_SUBREAPER enrolment (1.5.0). `init_reap_services` returns a service that the sweep took with its exit code, like any other (1.21.1). argonaut's own PID-1 loop reaps on SIGCHLD from a signalfd (1.6.0+); a child that ends just before it goes to sleep stays a zombie until the next signal (open, 2026-12-26 audit D-6) |
 | Signals and shutdown | **Implemented.** argonaut's PID 1 treats SIGTERM as poweroff and SIGINT (Ctrl-Alt-Del) as reboot, and syncs first. `init_execute_shutdown` / `init_stop_all` stop services in reverse dependency waves within one budget (1.16.2) |
 | Parallel startup | **Implemented.** `init_boot_execution_plan_waves`: one Kahn's pass, deterministic order inside each wave (1.15.6 / 1.16.1). The consumer runs the waves |
 | Cgroup per service | **Consumer.** argonaut stores an opaque `cgroup_limits` (1.13.0); kybernet joins the cgroup in its pre-exec hook |
 | Resource limits (rlimits) | **Implemented (1.17.0, ADR-014).** `fork_exec_service` applies `svc_def_rlimits` in the child before the pre-exec hook: NOFILE, AS, NPROC and CORE, each as both soft and hard limit, and a refused limit fails the start closed (126). Set with `svc_rlimits_new` / `svc_def_set_rlimits`. kybernet also limits services through `cgroup_limits` |
 | Privilege drop (uid / gid) | **Implemented (1.20.0).** A definition names a uid, a gid and supplementary groups (`svc_def_set_ids`, `svc_def_set_groups`). A registered pre-exec hook owns them, as kybernet's does; with no hook the spawn child applies them itself and fails closed (126) |
-| Forking services | **Implemented.** `SVC_FORKING`: the PID is read from the PID file strictly (no symlinks or FIFOs; numeric only; 1.16.1), and the start is bounded by a 90 s default timeout |
+| Forking services | **Implemented.** `SVC_FORKING`: the PID is read from the PID file strictly (no symlinks or FIFOs; numeric only; 1.16.1), and the start is bounded by a 90 s default timeout. When the pid file is refused, the daemon is left running (open, 2026-12-26 audit D-11) |
 
 ## P1 — Should Have
 
@@ -54,6 +54,8 @@ is pinned in [`roadmap.md`](../development/roadmap.md).
 ### LUKS2 + TPM2
 - The unlock is `cryptsetup open --type luks2 --token-only --token-id 0 --tries 1 --`:
   the key comes only from the LUKS2 token, with one attempt and no passphrase fallback.
+- A successful open does not prove that the volume is encrypted: the LUKS2 header is not
+  authenticated (open, 2026-12-26 audit D-1). Use cryptsetup 2.8.9 or later.
 - `pcr_bindings` is **not** a sealing policy. It is a read-out set that kybernet compares
   for drift, and argonaut has no TPM code. Which boot states the TPM releases the key to
   is set at enrolment: see

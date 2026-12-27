@@ -7,6 +7,161 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.21.1] — 2026-12-27
+
+**A service that ended at the wrong moment stayed down for good, whatever its restart policy, and
+was never reported. It is restarted now like any other.**
+
+`init_reap_services` asks about each service's own pid first, and then takes every other child that
+has ended with `waitpid(-1)`. A service that ended between the two was taken by the second step, which
+threw its exit status away. The service was marked stopped. The call did not return its exit, so
+nobody asked its restart policy, and neither the audit chain nor the trace said that it had ended.
+
+- **How often:** it takes a service that ends while the call runs. With `/bin/false` started 500 times
+  and reaped in a tight loop, 1.21.0 lost 133, 150 and 148 of the exits in three runs. 1.21.1 lost none
+  in three. A real supervisor calls it far less: of 422 boots of kybernet with a service that fails
+  over and over, two lost it that way.
+- **Who is reached:** every consumer that calls `init_reap_services`. kybernet did up to 1.12.0. Its
+  1.13.0 reaps its services itself, because of this fault.
+- **Nothing to migrate.** No public function is added, and none changes its signature.
+
+51 suites / 2,454 assertions, 0 failures, on x86_64 and under qemu-aarch64. The pins are those of
+1.21.0.
+
+The security-hardening pass of this release is
+`docs/audit/2026-12-26-audit.md`: 0 CRITICAL, 0 HIGH, 3 MEDIUM,
+12 LOW. Two LOWs belong to this repair and are fixed here. The other thirteen findings are open
+(see Security).
+
+### Fixed
+
+- **`init_reap_services` returns an exit that the sweep took,** with the exit code (-1 when a signal
+  ended the service) and what the restart policy says. It is audited, as `Stopped(0)` or
+  `CrashDetected`, and a service that failed is left `STATE_FAILED`. It was left `STATE_STOPPED`, with
+  no record. A run of ten seconds or more clears the restart count here too.
+- **A service whose record names another process than the one argonaut started:** the end of the named
+  process was lost every time, not only at the wrong moment. A consumer that takes a service's
+  `MAINPID=` into the record with `managed_svc_set_pid` has such services; argonaut itself does not
+  act on `MAINPID=`. The end of either process is returned now, and only one per call.
+  - **When the named process ends, argonaut ends the one that it tracks for the service, too,** with
+    its process group, by SIGKILL. Left alive, it would run beside the copy that the restart policy
+    starts, and no stop, watchdog or shutdown would reach it. 1.21.0 let it go as well, but started no
+    other.
+  - **Only when it is argonaut's own child,** as for every stop. A forking service is tracked by what
+    its pid file named. A daemon that has left its parent is argonaut's child by then. When the file is
+    stale and names a process that is not, that one gets no signal.
+- **`proc_table_reap_orphans` and `proc_table_reap_orphans_into` keep the status of a tracked process
+  they take.** The next `proc_table_reap` or `proc_table_stop_all` returns it with its exit code.
+  `proc_table_reap` returned -1 for it, so a clean end read as a crash, and without a pidfd (Linux
+  before 5.3) it never returned the process at all. `proc_table_stop_all` returned -1.
+- **`init_stop_service`, `init_stop_all` and `init_execute_shutdown` read that status too.** They
+  answered -1 for a service that a direct call of the sweep had taken, and audited a clean end as
+  `Stopped(fail)`. They answer what they answer for a service nobody had reaped: its exit code, or
+  128 + the signal.
+
+`init_last_orphan_count()` counts what it always did: all that the sweep took. A service that ended at
+that moment is in the count as well as in the results, and 256 still means that the sweep was full and
+has to be called again.
+
+### Security
+
+| Finding | Severity | State |
+|---|---|---|
+| D-4: a second copy of a service whose named process ended | LOW | Fixed (above). The prepared 1.21.1 brought it in; no release had it |
+| D-5: a stop after a direct sweep lost the exit code | LOW | Fixed (above) |
+
+**Open, with an item each in `docs/development/roadmap.md`.**
+None is new in this release, and none above LOW is reached by the shipped binary or by kybernet's calls
+into argonaut:
+- **MEDIUM, library only:**
+  - the edge-boot unlock takes a successful `cryptsetup open` as proof of encryption, and a LUKS2
+    header that someone changed on the disk makes it succeed on a volume that stores plaintext (D-1);
+  - a NUL byte in a description, an argument or an environment value injects directives into a
+    generated systemd unit (D-2);
+  - a running service can grow PID 1's memory through its notify datagrams, by 36 KB for each of
+    1 KB (D-3).
+- **LOW, in the shipped binary:** the PID-1 loop can sleep beside a zombie until the next signal (D-6).
+- **LOW, through kybernet's config:** a command check that leaves a process behind adds one on every
+  probe (D-7); a NUL in a command check shortens the command (D-8); the HTTP check's request write has
+  no deadline (D-9); a ready check allocates on every start (D-10); a forking service whose pid file is
+  refused is FAILED while its daemon runs on (D-11).
+- **LOW, library only:** D-12 to D-15.
+
+**Known-CVE sweep:** 2025 and 2026, above all since 2026-10-14. argonaut shares the class of three: the
+LUKS2 header (CVE-2025-59054 and its like, D-1), the small message that costs a privileged parser much
+memory (systemd GHSA-5rm9-cc37-35gq, D-3) and the probe that leaves a child behind (CVE-2026-53495,
+D-7). Use cryptsetup 2.8.9 or later: it fixes how cryptsetup itself reads a crafted LUKS2 header.
+
+### Tests
+
+**50 → 51 suites, 2,124 → 2,454 assertions.**
+- **`service_exits.tcyr` (new, 329).** It does not race for the moment, it holds it: the suite's own
+  `sys_waitpid` ends the processes when the sweep begins, after every pid was asked about, and waits
+  until each can be reaped. So a clean end, a failure and a kill are lost on 1.21.0 on every run, with
+  pidfds and without. Beside that:
+  - a long run and a short one at the restart limit, a service with two processes, and 260 orphans
+    with one service in the sweep's 256 and one behind them;
+  - when a service's named process ends: the one argonaut started ends with its process group, a
+    restart leaves one copy, and a number that may be someone else's by now gets no signal;
+  - the same for a forking service: its daemon ends, and a process that a stale pid file names lives on;
+  - a caller of `proc_table_reap` and `proc_table_reap_orphans_into`, and a stop, by itself or with
+    all the others, after such a call;
+  - what a tick costs: no memory for an exit at the sweep, and one `waitpid` more for an orphan, not
+    one per service;
+  - `/bin/false` started 300 times with nothing held, and every exit counted.
+  - Against 1.21.0's source, 110 of its assertions fail.
+- **`harden_core` (+1):** the C-7 group calls the code that took the place of
+  `_init_clear_reaped_pids`, and checks that a pid number met twice in one sweep is one exit.
+- **Mutation-checked:** 51 mutants of the new code, one change each. 45 fail a suite. The other six
+  drop a precaution that no test can tell is gone: clearing a buffer the kernel fills, skipping the
+  empty slots of a map, a null check, or a test that saves a walk when the sweep took nothing.
+  - The check that only argonaut's own child is ended came after them, with 13 mutants of the function
+    that holds it: 12 fail. The other lets pid 1 past the first test, and the next one refuses it.
+- **kybernet:** its 1.13.0 tree, built against this source, passes its suite, 1,179 / 1,179.
+
+### Performance
+
+**The reap path costs what it did.** 12 alternating runs of 1.21.0 and 1.21.1, pinned to one core, with
+20 services running (µs per call, median):
+
+| `init_reap_services` with | 1.21.0 | 1.21.1 |
+|---|---:|---:|
+| nothing ended | 37.1 | 35.8 |
+| one service ended | 78.3 | 79.4 |
+| one orphan ended | 59.0 | 59.0 |
+| 255 orphans ended | 1,307 | 1,319 |
+
+These runs came before the two repairs of the security pass, whose code none of the four rows reaches.
+A shorter run with them (seven alternating rounds, the first three rows) shows no difference from
+1.21.0 either.
+
+**The bench gate: neutral.** None of the 29 micros drives the reap path. In 20 alternating rounds of the
+1.21.0 and 1.21.1 bench binaries, pinned to one core at load 5, every interquartile range overlaps
+(`init_new_desktop` 16.96 → 16.92 µs, `resolve_order_chain_100` 83.8 → 86.0, `generate_unit` 2.06 → 2.18,
+`audit_log_record` 2.18 → 2.18). The row is `1.21.1-reaping` in `bench-history.csv`. It reads far below
+`1.21.0-toolchain`, which was taken at load 55.
+
+### Binary
+
+- **The same size on both:** x86_64 327,264 B and aarch64 1,384,032 B. The new code fits in the padding
+  after the code segment, which runs to the next 4 KB boundary on x86_64 and the next 64 KB boundary
+  on aarch64.
+
+### Documentation
+
+- **What kybernet pins** is corrected in `state.md` and the roadmap: 1.21.0, since kybernet 1.13.0.
+  `SECURITY.md` named an older pin and names none now.
+- **ADR-016** says what argonaut's own sweep leaves in the process table, and which calls read it.
+- **`SECURITY.md`** says which signals go to argonaut's own children only. It said that of every signal,
+  but the watchdog kills the process that argonaut tracks, child or not.
+- **`SECURITY.md`, `docs/security/posture.md`, architecture note 005 and ADR-004** name the open
+  findings where they had claimed the case was covered. `README.md` no longer calls the unit escaping
+  injection-safe.
+- **`state.md`:** 1.19.0's statement that a restart allocates nothing holds for a service without a
+  ready check.
+
+---
+
 ## [1.21.0] — 2026-12-24
 
 **cyrius 6.7.18 → 6.7.24, libro 2.11.3 → 2.15.0 and sigil 3.13.15 → 3.14.10, and the faults the move

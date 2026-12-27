@@ -25,7 +25,7 @@ off.
   - define, enable, disable, start and stop services, in dependency order;
   - simple, forking (PID file), oneshot and notify (sd_notify `READY=1`) service types;
   - startup in waves, by Kahn's algorithm, with a deterministic order inside each wave.
-- **Health checks:** HTTP, TCP, command and process-alive, all with bounded deadlines.
+- **Health checks:** HTTP, TCP, command and process-alive, with deadlines.
 - **Restarts:** always / on-failure / never, with exponential backoff inside a restart
   window. A service gives up at `max_restarts`, and the give-up is audited.
 - **Watchdog:** `WATCHDOG=1` keepalives over an authenticated sd_notify socket.
@@ -38,7 +38,7 @@ off.
   Argon2id credential.
 - **Audit trail:** [libro](https://github.com/MacCracken/libro) SHA-256 hash-linked chain.
   Optional persistence, signed snapshots and merkle proofs.
-- **systemd interop:** unit-file generation with injection-safe escaping, and tmpfiles
+- **systemd interop:** unit-file generation with escaping per setting, and tmpfiles
   entries applied natively without following symlinks.
 - **Security policy:** per-service seccomp / Landlock / capability fields, plus a
   fail-closed **pre-exec hook** between fork and exec. **argonaut does not enforce the
